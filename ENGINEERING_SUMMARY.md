@@ -1,5 +1,57 @@
 # Final engineering summary
 
+## Java Maven implementation
+
+The Java 17+ multi-module parent [`pom.xml`](./pom.xml) contains the
+standard-library control plane in [`orchestrator/`](./orchestrator/) and the
+Spring Boot 3.3.13, Spring Data JPA and H2 service in
+[`target-service/`](./target-service/). Maven Wrapper 3.9.9 removes the need
+for a globally installed Maven; first-time distribution and dependency
+downloads require repository access.
+
+The Java DAG runs requirements, architecture approval, implementation and
+documentation in parallel where eligible, testing after implementation, and
+release readiness after testing and documentation. Testing invokes the Maven
+wrapper against the target before the release gate. The engine records
+stage hashes and decisions, bounded retries, snapshots and rollback, and
+downstream invalidation on detected upstream drift. Replay emits static
+templates; live mode invokes a configured external executable and is not
+guaranteed to adapt code correctly. The Java service uses an in-memory H2
+database by default, Base62 codes, HTTPS destination checks, a 30-day TTL
+ceiling, 302 redirects and a bounded background analytics queue.
+
+### Recorded Java runs
+
+| Run | Evidence in its audit and metrics |
+| --- | --- |
+| [`01_greenfield`](./runs/01_greenfield/) | Six stages succeeded; architecture and release were approved. |
+| [`02_brownfield`](./runs/02_brownfield/) | Six stages succeeded; architecture and release were approved. |
+| [`03_ambiguous_replan`](./runs/03_ambiguous_replan/) | Six stages succeeded; requirements, architecture and release were approved. The audit contains **no** hash-drift or invalidation events. |
+
+Each saved Java run reports zero retries and rollbacks. The replay labels
+share the same source templates; the artifacts do not establish distinct
+semantic implementations for the three scenarios. The Java drift JUnit test
+separately verifies re-execution after an upstream edit. Audit records report
+stage outcomes, not the Maven test console output.
+
+The local Surefire reports available during this review show four Java
+orchestrator tests and two Spring integration tests passing. They are local
+build outputs, not archived run evidence. Reproduce from the root with:
+
+```sh
+./mvnw -f orchestrator/pom.xml test
+./mvnw -f target-service/pom.xml test
+./mvnw test
+```
+
+See the [Java replay commands](./README.md#java-replay-scenarios) for all
+three scenarios and an isolated target. Java generated tests cannot overwrite
+differing existing test files, but these path checks and content policies are
+not a sandbox or a complete test-tampering defense. Destination validation
+and DNS checks are not a substitute for an independent security review.
+
+## Python implementation
+
 ## Plan and rationale
 
 The orchestrator wraps probabilistic agent output in a deterministic DAG,
@@ -31,7 +83,7 @@ request rather than asserting compliance with unseen text.
    has no hash-drift or invalidation events.** The current orchestrator test
    `test_ambiguous_fixture_marker_and_upstream_drift` separately exercises
    an upstream edit at release and verifies downstream re-execution. Follow
-   the [README replay steps](./README.md#replay-the-three-scenarios) to
+   the [README replay steps](./README.md#replay-the-three-python-scenarios) to
    produce a new trace.
 
 Current validation: 12 orchestrator and 27 service tests passed with Python

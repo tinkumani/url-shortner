@@ -1,13 +1,105 @@
 # Agentic SDLC orchestrator and URL shortener
 
-This repository contains two layers: a governed SDLC control plane in
-[`orchestrator/`](./orchestrator/) and a SQLite-backed URL shortener execution
-workspace in [`target_service/`](./target_service/). Recorded scenario
-artifacts and audit traces are in [`scenarios/`](./scenarios/). See the
-[system architecture](./ARCHITECTURE.md) and
+This repository contains Java and Python versions of an agentic SDLC
+orchestrator and URL shortener. The Java Maven modules are
+[`orchestrator/`](./orchestrator/) and [`target-service/`](./target-service/);
+their recorded runs are in [`runs/`](./runs/). The original Python control
+plane also lives in `orchestrator/`, with its SQLite-backed target in
+[`target_service/`](./target_service/) and runs in [`scenarios/`](./scenarios/).
+See the [system architecture](./ARCHITECTURE.md) and
 [engineering summary](./ENGINEERING_SUMMARY.md).
 
-## Prerequisites
+## Java Maven workspace
+
+The Java control plane uses JUnit 5; the target uses Spring Boot 3.3.13,
+Spring Data JPA and H2. Java 17+ and a POSIX shell are required. The
+checked-in Maven Wrapper downloads Maven 3.9.9 and dependencies on first
+use; global Maven is not required.
+
+```sh
+./mvnw test
+./mvnw -f orchestrator/pom.xml test
+./mvnw -f target-service/pom.xml test
+```
+
+The current workspace now has generated target sources and tests. The
+Java `TESTING` stage runs `./mvnw -f <target>/pom.xml -DfailIfNoTests=true
+test` after implementation and before release approval.
+
+### Java replay scenarios
+
+**Use a disposable target:** replay can replace generated application files
+after architecture approval, and failure or rejection restores the entire
+target snapshot. Stop the service and keep live H2 data outside the target.
+The following commands create a fresh Maven target under the repository,
+then run each scenario with its own audit directory:
+
+```sh
+JAVA_DEMO="$(mktemp -d ./orchestrator/java-demo.XXXXXX)"
+mkdir -p "$JAVA_DEMO/target-service"
+cp pom.xml "$JAVA_DEMO/pom.xml"
+cp target-service/pom.xml "$JAVA_DEMO/target-service/pom.xml"
+
+./mvnw -f orchestrator/pom.xml compile exec:java \
+  -Dexec.args="--scenario greenfield --mode replay --target $JAVA_DEMO/target-service --run-dir $JAVA_DEMO/01_greenfield"
+./mvnw -f orchestrator/pom.xml compile exec:java \
+  -Dexec.args="--scenario brownfield --mode replay --target $JAVA_DEMO/target-service --run-dir $JAVA_DEMO/02_brownfield"
+./mvnw -f orchestrator/pom.xml compile exec:java \
+  -Dexec.args="--scenario ambiguous --mode replay --target $JAVA_DEMO/target-service --run-dir $JAVA_DEMO/03_ambiguous_replan"
+```
+
+Review the artifact path shown at each prompt and respond `y`, `n`, or
+`edit` (finish replacement text with `.`). The ambiguous scenario adds a
+requirements gate. To demonstrate actual re-execution, edit
+`$JAVA_DEMO/03_ambiguous_replan/artifacts/requirements.md` in another terminal
+while the first release gate is waiting; approve and review the repeated
+gates. Inspect that run's `audit_trace.jsonl` for `artifact_hash_drift` and
+`node_invalidated`. An edit at the initial requirements gate happens before
+downstream stages run.
+
+Replay uses the same static source templates for all three scenario labels;
+it does not synthesize scenario-specific code from edits. Testing refuses to
+overwrite a differing existing test. Use a fresh run directory each time,
+because audits append.
+
+Recorded Java artifacts, audit traces and metrics are available at
+[`runs/01_greenfield/`](./runs/01_greenfield/),
+[`runs/02_brownfield/`](./runs/02_brownfield/) and
+[`runs/03_ambiguous_replan/`](./runs/03_ambiguous_replan/). The saved
+ambiguous audit records the requirements approval but **no drift event**.
+
+Live mode requires `AGENTIC_LIVE_COMMAND` set to the path of a trusted
+executable. The orchestrator invokes it with the stage name as its sole
+argument and sends scenario, direct upstream content, feedback and formatting
+instructions on stdin. For implementation/testing, it must output complete
+file blocks delimited by `@@file relative/path` and `@@end` on separate
+lines; other stages return plain text. The executable is not sandboxed and
+must not receive secrets or confidential source without authorization. Live
+output is not guaranteed correct or semantically adapted to edits.
+
+### Run the Java service
+
+```sh
+./mvnw -f target-service/pom.xml spring-boot:run
+```
+
+The default H2 database is in memory and is lost when the process exits.
+The service accepts `POST /shorten` with `url` and optional `ttlSeconds`,
+`POST /shorten/batch` with an `items` array, `GET /{code}`,
+`GET /stats/{code}` and `GET /health?analytics=true`. For example:
+
+```sh
+curl -i -X POST http://127.0.0.1:8080/shorten \
+  -H 'Content-Type: application/json' \
+  -d '{"url":"https://example.com/","ttlSeconds":3600}'
+```
+
+Java accepts HTTPS destinations, rechecks destination addresses on redirect
+and optionally blocks domains through `shortener.blocked-domains`. Click
+counts are eventually consistent; the bounded queue may drop events. These
+commands are separate from the Python commands below.
+
+## Python prerequisites
 
 - Python 3.11 or newer; the application and tests use only the standard
   library. Run all commands below from the repository root.
@@ -16,7 +108,7 @@ artifacts and audit traces are in [`scenarios/`](./scenarios/). See the
 - Replay is offline. Live mode additionally requires a configured network
   API or the Copilot CLI; it may incur external service costs.
 
-## Run the tests
+## Run the Python tests
 
 ```sh
 export PYTHONDONTWRITEBYTECODE=1
@@ -29,7 +121,7 @@ Run the service suite from its directory because its tests import `app`.
 The testing node in a replay produces a recorded document; it does **not**
 execute these commands.
 
-## Replay the three scenarios
+## Replay the three Python scenarios
 
 **Use a disposable target.** Replay applies complete replacement files after
 the architecture approval, and rollback replaces the *entire* target
@@ -78,7 +170,7 @@ For each run, the selected run directory contains `artifacts/`,
 `audit_trace.jsonl`, and `metrics.json`. Use a fresh directory per run: audit
 events append while metrics and artifacts are overwritten.
 
-## Live scenarios
+## Python live scenarios
 
 Live mode sends prompts to a provider and can replace target files. It does
 not load the fixture or automatically provide the target source tree to the
@@ -113,7 +205,7 @@ python3 -m orchestrator.main --mode live --provider api --requirements-ambiguous
 The copies represent the **current** service, not historical scenario
 baselines. The CLI has no automatic service-code ingestion or test execution.
 
-## Run and exercise the service
+## Run and exercise the Python service
 
 In one terminal, using a fresh local database:
 

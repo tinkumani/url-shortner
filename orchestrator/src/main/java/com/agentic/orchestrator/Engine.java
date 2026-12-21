@@ -1,0 +1,265 @@
+package com.agentic.orchestrator;
+
+import static com.agentic.orchestrator.Model.Stage.*;
+
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.EnumMap;
+import java.util.EnumSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+
+public final class Engine {
+    public static final int MAX_RETRIES = 3;
+    public record Output(String content, Map<String, String> files) {
+        public Output { files = Map.copyOf(files); }
+        public static Output text(String content) { return new Output(content, Map.of()); }
+    }
+    @FunctionalInterface public interface Agent {
+        Output generate(Model.Stage stage, Map<Model.Stage, String> upstream, String feedback) throws Exception;
+    }
+    @FunctionalInterface public interface Human {
+        Reply decide(Model.Stage stage, Path artifact) throws Exception;
+    }
+    @FunctionalInterface public interface TestRunner { void run() throws Exception; }
+    public record Reply(String decision, String replacement) {}
+
+    private static final Map<Model.Stage, Set<Model.Stage>> DEPS = Map.of(
+            REQUIREMENTS, Set.of(), ARCHITECTURE, Set.of(REQUIREMENTS),
+            IMPLEMENTATION, Set.of(ARCHITECTURE), TESTING, Set.of(IMPLEMENTATION),
+            DOCUMENTATION, Set.of(ARCHITECTURE), RELEASE_READINESS, Set.of(TESTING, DOCUMENTATION));
+    private final Path target, artifacts;
+    private final Agent agent;
+    private final Human human;
+    private final TestRunner testRunner;
+    private final Telemetry telemetry;
+    private final boolean ambiguous;
+    private Model.RunState state = Model.RunState.initial();
+    private final Map<Model.Stage, String> approved = new EnumMap<>(Model.Stage.class);
+
+    public Engine(Path target, Path runDirectory, Agent agent, Human human,
+                  TestRunner testRunner, boolean ambiguous) throws IOException {
+        this.target = target.toAbsolutePath().normalize();
+        this.artifacts = runDirectory.toAbsolutePath().normalize().resolve("artifacts");
+        if (artifacts.startsWith(this.target)) throw new IllegalArgumentException("run directory must be outside target");
+        Files.createDirectories(artifacts);
+        this.agent = agent;
+        this.human = human;
+        this.testRunner = testRunner;
+        this.ambiguous = ambiguous;
+        this.telemetry = new Telemetry(runDirectory);
+    }
+
+    public synchronized Model.RunState state() { return state; }
+    public Telemetry telemetry() { return telemetry; }
+    private Path artifact(Model.Stage stage) { return artifacts.resolve(stage.name().toLowerCase() + ".md"); }
+    private synchronized boolean done(Model.Stage stage) {
+        return state.statuses().get(stage) == Model.Status.SUCCEEDED;
+    }
+    private synchronized void status(Model.Stage stage, Model.Status status) { state = state.status(stage, status); }
+    private synchronized void hash(Model.Stage stage, String hash) { state = state.artifact(stage, hash); }
+
+    public void run() throws Exception {
+        Path snapshot = Guardrails.snapshotDirectory(target);
+        boolean completed = false;
+        boolean restored = false;
+        try {
+            telemetry.audit("run_started", "orchestrator", null, Map.of());
+            schedule();
+            telemetry.audit("run_succeeded", "orchestrator", null, Map.of());
+            completed = true;
+        } catch (Exception failure) {
+            long recoveryStart = System.nanoTime();
+            synchronized (this) { state = state.stopped(); }
+            telemetry.audit("safe_stop", "orchestrator", null, Map.of("error_type", failure.getClass().getSimpleName()));
+            telemetry.rollback();
+            try {
+                Guardrails.restoreSnapshot(snapshot, target);
+                restored = true;
+                telemetry.recovered((System.nanoTime() - recoveryStart) / 1e9);
+                telemetry.audit("rollback_succeeded", "orchestrator", null, Map.of());
+            } catch (Exception rollback) {
+                failure.addSuppressed(rollback);
+                telemetry.audit("rollback_failed", "orchestrator", null, Map.of("error_type", rollback.getClass().getSimpleName()));
+            }
+            throw failure;
+        } finally {
+            try { telemetry.writeMetrics(); }
+            finally { if (completed || restored) Guardrails.deleteTree(snapshot.getParent()); }
+        }
+    }
+
+    private void schedule() throws Exception {
+        while (true) {
+            if (!done(REQUIREMENTS)) execute(REQUIREMENTS);
+            if (ambiguous && !state().hashes().get(REQUIREMENTS).equals(approved.get(REQUIREMENTS)))
+                approve(REQUIREMENTS);
+            if (!done(ARCHITECTURE)) {
+                execute(ARCHITECTURE);
+                approve(ARCHITECTURE);
+            }
+            ExecutorService pool = Executors.newFixedThreadPool(2);
+            try {
+                CompletableFuture<Void> implementation = done(IMPLEMENTATION)
+                        ? CompletableFuture.completedFuture(null)
+                        : CompletableFuture.runAsync(() -> unchecked(IMPLEMENTATION), pool);
+                CompletableFuture<Void> testing = done(TESTING)
+                        ? implementation : implementation.thenRunAsync(() -> unchecked(TESTING), pool);
+                CompletableFuture<Void> documentation = done(DOCUMENTATION)
+                        ? CompletableFuture.completedFuture(null)
+                        : CompletableFuture.runAsync(() -> unchecked(DOCUMENTATION), pool);
+                try { CompletableFuture.allOf(testing, documentation).join(); }
+                catch (CompletionException e) {
+                    if (e.getCause() instanceof Exception cause) throw cause;
+                    throw e;
+                }
+            } finally { pool.shutdown(); }
+            if (!done(RELEASE_READINESS)) {
+                execute(RELEASE_READINESS);
+                approve(RELEASE_READINESS);
+            }
+            if (java.util.Arrays.stream(Model.Stage.values()).allMatch(this::done)) return;
+        }
+    }
+
+    private void unchecked(Model.Stage stage) {
+        try { execute(stage); }
+        catch (Exception e) { throw new CompletionException(e); }
+    }
+
+    private void execute(Model.Stage stage) throws Exception {
+        synchronized (this) {
+            if (state.safeStop() || DEPS.get(stage).stream().anyMatch(dep -> !done(dep)))
+                throw new IllegalStateException("entry gate blocked " + stage);
+            state = state.status(stage, Model.Status.RUNNING);
+        }
+        telemetry.started();
+        telemetry.audit("stage_started", "orchestrator", stage, Map.of());
+        String feedback = null;
+        long firstFailure = 0;
+        for (int attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+            if (attempt > 0) telemetry.retry();
+            telemetry.audit("attempt_started", "orchestrator", stage, Map.of("attempt", Integer.toString(attempt + 1)));
+            try {
+                Map<Model.Stage, String> upstream = new EnumMap<>(Model.Stage.class);
+                for (Model.Stage dependency : DEPS.get(stage))
+                    upstream.put(dependency, Files.readString(artifact(dependency)));
+                long started = System.nanoTime();
+                Output output;
+                try { output = agent.generate(stage, Map.copyOf(upstream), feedback); }
+                finally { telemetry.ai((System.nanoTime() - started) / 1e9); }
+                Guardrails.validateContent(output.content());
+                if (!output.files().isEmpty() && stage != IMPLEMENTATION && stage != TESTING)
+                    throw new Guardrails.PolicyException("files are not allowed in this stage");
+                for (var entry : output.files().entrySet()) {
+                    Guardrails.validateContent(entry.getValue());
+                    Path relative = Path.of(entry.getKey()).normalize();
+                    if ((stage == IMPLEMENTATION && relative.startsWith(Path.of("src", "test")))
+                            || (stage == TESTING && !relative.startsWith(Path.of("src", "test"))))
+                        throw new SecurityException("stage is not permitted to write this path");
+                    Path path;
+                    try { path = Guardrails.safeDestination(target, entry.getKey()); }
+                    catch (Guardrails.PolicyException ex) { throw new SecurityException(ex.getMessage(), ex); }
+                    if (stage == TESTING && Files.exists(path) && !Files.readString(path).equals(entry.getValue()))
+                        throw new SecurityException("refusing to overwrite an existing test");
+                    Files.createDirectories(path.getParent());
+                    Files.writeString(path, entry.getValue(), StandardCharsets.UTF_8);
+                }
+                if (stage == TESTING) testRunner.run();
+                StringBuilder recorded = new StringBuilder(output.content()).append('\n');
+                output.files().entrySet().stream().sorted(Map.Entry.comparingByKey())
+                        .forEach(entry -> recorded.append(entry.getKey()).append(" sha256=")
+                                .append(Model.sha256(entry.getValue())).append('\n'));
+                Files.writeString(artifact(stage), recorded, StandardCharsets.UTF_8);
+                String digest = Model.sha256(recorded.toString());
+                hash(stage, digest);
+                status(stage, Model.Status.SUCCEEDED);
+                if (attempt == 0) telemetry.firstPass();
+                if (firstFailure != 0) telemetry.recovered((System.nanoTime() - firstFailure) / 1e9);
+                telemetry.audit("stage_succeeded", "orchestrator", stage, Map.of("hash", digest));
+                return;
+            } catch (SecurityException e) {
+                status(stage, Model.Status.FAILED);
+                throw e;
+            } catch (Exception e) {
+                if (firstFailure == 0) firstFailure = System.nanoTime();
+                feedback = e.getClass().getSimpleName() + ": " + e.getMessage();
+                telemetry.audit("attempt_failed", "orchestrator", stage, Map.of("error_type", e.getClass().getSimpleName()));
+                if (attempt == MAX_RETRIES) {
+                    status(stage, Model.Status.FAILED);
+                    throw new IllegalStateException(stage + " exhausted retries", e);
+                }
+            }
+        }
+    }
+
+    private void approve(Model.Stage stage) throws Exception {
+        Map<Model.Stage, String> before = existingHashes();
+        while (true) {
+            long start = System.nanoTime();
+            Reply reply;
+            try { reply = human.decide(stage, artifact(stage)); }
+            finally { telemetry.human((System.nanoTime() - start) / 1e9); }
+            String decision = reply.decision();
+            telemetry.audit("human_approval", "human", stage, Map.of("decision", decision));
+            if ("n".equals(decision)) throw new SecurityException("human rejected " + stage);
+            if ("edit".equals(decision)) {
+                Guardrails.validateContent(reply.replacement());
+                Files.writeString(artifact(stage), reply.replacement());
+                continue;
+            }
+            if (!"y".equals(decision)) throw new IllegalArgumentException("invalid decision");
+            break;
+        }
+        Guardrails.validateContent(Files.readString(artifact(stage)));
+        Map<Model.Stage, String> after = existingHashes();
+        for (var entry : after.entrySet()) {
+            if (!entry.getValue().equals(before.get(entry.getKey()))) {
+                Model.Stage changed = entry.getKey();
+                hash(changed, entry.getValue());
+                telemetry.audit("artifact_hash_drift", "human", changed, Map.of(
+                        "old_hash", before.getOrDefault(changed, ""), "new_hash", entry.getValue()));
+                for (Model.Stage dependent : downstream(changed)) {
+                    status(dependent, Model.Status.PENDING);
+                    telemetry.audit("node_invalidated", "orchestrator", dependent, Map.of("cause", changed.name()));
+                }
+            }
+        }
+        String digest = after.get(stage);
+        approved.put(stage, digest);
+        synchronized (this) {
+            state = state.artifact(stage, digest).decision(new Model.Decision(stage, "human", "y", digest, Instant.now()));
+        }
+    }
+
+    private Map<Model.Stage, String> existingHashes() throws IOException {
+        Map<Model.Stage, String> hashes = new EnumMap<>(Model.Stage.class);
+        for (Model.Stage stage : Model.Stage.values()) {
+            if (Files.exists(artifact(stage))) hashes.put(stage, Model.sha256(Files.readString(artifact(stage))));
+        }
+        return hashes;
+    }
+
+    private static Set<Model.Stage> downstream(Model.Stage stage) {
+        Set<Model.Stage> result = EnumSet.noneOf(Model.Stage.class);
+        boolean changed;
+        do {
+            changed = false;
+            for (Model.Stage candidate : Model.Stage.values()) {
+                if (!result.contains(candidate) && (DEPS.get(candidate).contains(stage)
+                        || DEPS.get(candidate).stream().anyMatch(result::contains)))
+                    changed |= result.add(candidate);
+            }
+        } while (changed);
+        return result;
+    }
+}
