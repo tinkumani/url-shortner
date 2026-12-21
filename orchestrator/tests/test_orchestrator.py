@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import io
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -12,16 +14,14 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
+from orchestrator.agents import ReplayAgent
+from orchestrator.engine import HITLReply, Orchestrator
+from orchestrator.guardrails import PolicyViolation, validate_external_url
+from orchestrator.main import main
+from orchestrator.state import NODE_DEPENDENCIES, PARALLEL_NODES, NodeStatus, RunState
+
+
 PROJECT_DIR = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(PROJECT_DIR))
-
-from agents import ReplayAgent  # noqa: E402
-from engine import HITLReply, Orchestrator  # noqa: E402
-from guardrails import PolicyViolation, validate_external_url  # noqa: E402
-from main import main  # noqa: E402
-from state import NODE_DEPENDENCIES, PARALLEL_NODES, NodeStatus, RunState  # noqa: E402
-
-
 FIXTURE = PROJECT_DIR / "replay_artifacts.json"
 
 
@@ -152,6 +152,20 @@ class OrchestratorTests(unittest.TestCase):
                 "# Clarified requirement\nAnswer: keep existing API behavior.",
             )
             self.assertEqual(hitl.calls.count("requirements"), 2)
+
+    def test_cli_module_help_without_pythonpath(self) -> None:
+        env = os.environ.copy()
+        env.pop("PYTHONPATH", None)
+        result = subprocess.run(
+            [sys.executable, "-m", "orchestrator.main", "--help"],
+            cwd=PROJECT_DIR.parent,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Run the staged service orchestrator.", result.stdout)
 
     def test_cli_replay_creates_target_and_writes_telemetry(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

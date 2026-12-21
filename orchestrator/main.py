@@ -7,10 +7,10 @@ import sys
 import uuid
 from pathlib import Path
 
-from agents import LiveAgent, ReplayAgent
-from engine import Orchestrator
-from state import RunState
-from telemetry import Telemetry, log_structured
+from .agents import LiveAgent, ReplayAgent
+from .engine import Orchestrator
+from .state import RunState
+from .telemetry import Telemetry, log_structured
 
 
 def build_parser() -> argparse.ArgumentParser:

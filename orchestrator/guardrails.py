@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
-from telemetry import log_structured
+from .telemetry import log_structured
 
 
 class PolicyViolation(RuntimeError):

@@ -11,8 +11,8 @@ import urllib.request
 from pathlib import Path
 from typing import Protocol
 
-from guardrails import validate_external_url
-from telemetry import log_structured
+from .guardrails import validate_external_url
+from .telemetry import log_structured
 
 
 class Agent(Protocol):

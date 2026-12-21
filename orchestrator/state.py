@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 
-from telemetry import Telemetry, log_structured
+from .telemetry import Telemetry, log_structured
 
 
 NODE_DEPENDENCIES: dict[str, tuple[str, ...]] = {
