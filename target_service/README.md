@@ -22,7 +22,8 @@ production network boundary and TLS-terminating reverse proxy.
 
 - `POST /shorten` accepts a JSON object with required `url`, optional `alias`
   (3–32 letters, digits, underscore, or hyphen), and optional integer
-  `ttl_seconds` (1 second through 365 days). It returns `201` with the code and
+  `ttl_seconds` (1 second through the configured maximum, 30 days by default).
+  It returns `201` with the code and
   creation/expiration timestamps. Duplicate aliases return `409`.
 - `POST /shorten/batch` accepts `{"items":[{"url":"...","custom_alias":"...",
   "ttl_seconds":3600}]}` with 1–50 objects. Alias and TTL are optional. A
@@ -58,6 +59,29 @@ creation. DNS is checked again on redirects. Batch inserts share one SQLite
 transaction, while per-item validation and alias errors remain independent.
 Existing database tables are unchanged, so rollback can restore the old
 application files without a schema migration.
+
+## Enterprise controls
+
+- `SHORTENER_API_KEYS` is a JSON object mapping secret keys to `standard` or
+  `enterprise`. Supply it through the deployment's secret configuration,
+  never source code or logs. `REQUIRE_API_KEY=true` protects creation and stats
+  with `X-API-Key`; missing or invalid keys receive `401 invalid_api_key`.
+  The default is false; a supplied invalid key is still rejected on protected
+  routes. Redirects and health remain public. Authenticated keys have
+  per-key buckets, with enterprise rate and capacity five times standard;
+  unauthenticated requests retain the existing per-peer bucket.
+- `BLOCKED_DOMAINS` is an optional comma-separated set. Exact hosts and their
+  subdomains are checked case-insensitively at creation and redirect, in
+  addition to existing scheme and public-address validation.
+- `MAX_TTL_SECONDS` defaults to 2,592,000. Values over the maximum or at most
+  zero are rejected with `ttl_exceeded`. Omitted TTLs remain non-expiring
+  unless `DEFAULT_TTL_SECONDS` is configured. Existing stored links are not
+  modified. This changes the earlier one-year explicit maximum.
+- Valid `X-Request-ID` values (1–64 letters, digits, dot, underscore or
+  hyphen) are echoed; otherwise a UUID is generated. Request logs include
+  request ID and a tier plus truncated key fingerprint, never the key itself.
+  Failed authentication is rate limited by peer address. Terminate TLS at a
+  trusted proxy; API keys should be high-entropy secrets.
 
 For local latency evaluation, compare the old and new service under the same
 loopback HTTP workload, sampling cache-hit and forced-cache-miss redirects and

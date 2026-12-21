@@ -74,6 +74,61 @@ class FakeAgent:
 
 
 class OrchestratorTests(unittest.TestCase):
+    def test_ambiguous_fixture_marker_and_upstream_drift(self) -> None:
+        fixture_path = PROJECT_DIR / "replay_artifacts_ambiguous.json"
+        fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as temporary:
+            state = self.make_state(Path(temporary))
+            calls: list[str] = []
+            release_count = 0
+
+            def approve(node: str, artifact: Path, text: str, call: int) -> HITLReply:
+                nonlocal release_count
+                calls.append(node)
+                if node == "requirements" and calls.count("requirements") == 1:
+                    self.assertIn("[AMBIGUOUS]", text)
+                    self.assertFalse((state.target / "app.py").exists())
+                if node == "release_readiness":
+                    release_count += 1
+                    if release_count == 1:
+                        requirements = state.artifact_path("requirements")
+                        requirements.write_text(
+                            requirements.read_text(encoding="utf-8") + "\nHuman clarification.\n",
+                            encoding="utf-8",
+                        )
+                return HITLReply("y")
+
+            with redirect_stderr(io.StringIO()):
+                Orchestrator(
+                    state, ReplayAgent(fixture_path, state.correlation_id),
+                    ScriptedHITL(on_respond=approve),
+                ).run()
+            self.assertEqual(calls, [
+                "requirements", "architecture", "release_readiness",
+                "requirements", "architecture", "release_readiness",
+            ])
+            self.assertEqual(state.nodes["requirements"].attempts, 1)
+            for name in ("architecture", *PARALLEL_NODES, "release_readiness"):
+                self.assertEqual(state.nodes[name].attempts, 2)
+            self.assertIn("Human clarification.", state.artifact_path("requirements").read_text())
+            expected = json.loads(fixture["implementation"])["files"]
+            for name, content in expected.items():
+                self.assertEqual((state.target / name).read_text(encoding="utf-8"), content)
+            records = [
+                json.loads(line)
+                for line in (state.run_dir / "audit_trace.jsonl").read_text().splitlines()
+            ]
+            self.assertTrue(any(
+                record["event"] == "artifact_hash_drift"
+                and record.get("node") == "requirements"
+                and record.get("old_hash") != record.get("output_hash")
+                for record in records
+            ))
+            invalidated = {
+                record["node"] for record in records if record["event"] == "node_invalidated"
+            }
+            self.assertEqual(invalidated, {"architecture", *PARALLEL_NODES, "release_readiness"})
+
     def test_fixture_option_alias(self) -> None:
         parser = build_parser()
         self.assertEqual(

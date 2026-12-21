@@ -173,6 +173,8 @@ class Orchestrator:
             requirements = self.state.nodes["requirements"]
             if requirements.status != NodeStatus.SUCCEEDED:
                 self._execute_node("requirements")
+            if "[AMBIGUOUS]" in self.state.artifact_path("requirements").read_text(encoding="utf-8"):
+                self.requirements_ambiguous = True
             if self.requirements_ambiguous and self._approved_hashes.get("requirements") != requirements.output_hash:
                 self._human_approval("requirements")
 

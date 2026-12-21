@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ipaddress
+import hashlib
 import json
 import logging
 import math
@@ -47,10 +48,12 @@ class JSONLogFormatter(logging.Formatter):
         payload: dict[str, object] = {
             "timestamp": timestamp(utc_now()),
             "correlation_id": getattr(record, "correlation_id", "system"),
+            "request_id": getattr(record, "request_id", "system"),
+            "actor": getattr(record, "actor", "system"),
             "event": getattr(record, "event_name", record.getMessage()),
             "level": record.levelname.lower(),
         }
-        for field in ("client", "code", "error_type", "dropped_events", "batch_size"):
+        for field in ("client", "code", "error_type", "dropped_events", "batch_size", "request_id", "actor"):
             if hasattr(record, field):
                 payload[field] = getattr(record, field)
         if record.exc_info:
@@ -184,7 +187,39 @@ class ShortenerService:
         rate: float = 10.0,
         burst: float = 60.0,
         max_clients: int = 20_000,
+        api_keys: dict[str, str] | None = None,
+        require_api_key: bool = False,
+        blocked_domains: set[str] | None = None,
+        max_ttl_seconds: int = 2_592_000,
+        default_ttl_seconds: int | None = None,
     ) -> None:
+        if not isinstance(require_api_key, bool):
+            raise ValueError("require_api_key must be boolean")
+        if not isinstance(max_ttl_seconds, int) or isinstance(max_ttl_seconds, bool) or not 1 <= max_ttl_seconds <= MAX_TTL_SECONDS:
+            raise ValueError("invalid maximum TTL")
+        if default_ttl_seconds is not None and (
+            not isinstance(default_ttl_seconds, int) or isinstance(default_ttl_seconds, bool)
+            or not 1 <= default_ttl_seconds <= max_ttl_seconds
+        ):
+            raise ValueError("invalid default TTL")
+        if api_keys is not None and not isinstance(api_keys, dict):
+            raise ValueError("api_keys must be a mapping")
+        if any(not isinstance(key, str) or not key or not isinstance(tier, str) or tier not in {"standard", "enterprise"} for key, tier in (api_keys or {}).items()):
+            raise ValueError("invalid API key configuration")
+        if require_api_key and not api_keys:
+            raise ValueError("API keys are required but none are configured")
+        self.api_keys = dict(api_keys or {})
+        self.require_api_key = require_api_key
+        self.max_ttl_seconds = max_ttl_seconds
+        self.default_ttl_seconds = default_ttl_seconds
+        self.blocked_domains = set()
+        for domain in blocked_domains or set():
+            if not isinstance(domain, str) or not domain.rstrip(".") or any(c in domain for c in "/:@ \t\r\n"):
+                raise ValueError("invalid blocked domain")
+            try:
+                self.blocked_domains.add(domain.rstrip(".").encode("idna").decode("ascii").lower())
+            except UnicodeError as exc:
+                raise ValueError("invalid blocked domain") from exc
         self.database = Path(database)
         self.database.parent.mkdir(parents=True, exist_ok=True)
         self.cache_size = cache_size
@@ -200,6 +235,10 @@ class ShortenerService:
         self._analytics_lock = threading.Lock()
         self._lifecycle_lock = threading.Lock()
         self.limiter = TokenBucket(rate, burst, max_clients)
+        self.tier_limiters = {
+            "standard": TokenBucket(rate, burst, max_clients),
+            "enterprise": TokenBucket(rate * 5, burst * 5, max_clients),
+        }
         self._initialize_database()
         self._worker = threading.Thread(
             target=self._analytics_worker,
@@ -255,18 +294,31 @@ class ShortenerService:
             click_count=row["click_count"],
         )
 
-    def _prepare_record(self, target_url: str, alias: str | None, ttl_seconds: int | None) -> ShortURL:
+    def validate_destination(self, target_url: str) -> str:
         safe_url = validate_target_url(target_url)
+        host = urlsplit(safe_url).hostname
+        if host is not None:
+            try:
+                host = host.rstrip(".").encode("idna").decode("ascii").lower()
+            except UnicodeError as exc:
+                raise RequestError(400, "url hostname is malformed") from exc
+            if any(host == domain or host.endswith("." + domain) for domain in self.blocked_domains):
+                raise RequestError(400, "blocked_domain")
+        return safe_url
+
+    def _prepare_record(self, target_url: str, alias: str | None, ttl_seconds: int | None) -> ShortURL:
+        safe_url = self.validate_destination(target_url)
         if alias is not None and (
             not isinstance(alias, str) or not CODE_PATTERN.fullmatch(alias)
         ):
             raise RequestError(400, "alias must be 3-32 letters, digits, '_' or '-'")
-        if ttl_seconds is not None and (
-            isinstance(ttl_seconds, bool)
-            or not isinstance(ttl_seconds, int)
-            or not 1 <= ttl_seconds <= MAX_TTL_SECONDS
-        ):
-            raise RequestError(400, "ttl_seconds must be an integer within the supported range")
+        if ttl_seconds is None:
+            ttl_seconds = self.default_ttl_seconds
+        if ttl_seconds is not None:
+            if isinstance(ttl_seconds, bool) or not isinstance(ttl_seconds, int):
+                raise RequestError(400, "ttl_seconds must be an integer")
+            if not 1 <= ttl_seconds <= self.max_ttl_seconds:
+                raise RequestError(400, "ttl_exceeded")
         code = alias or secrets.token_urlsafe(6).replace("-", "_")[:10]
         created = utc_now()
         expires = timestamp(created + timedelta(seconds=ttl_seconds)) if ttl_seconds else None
@@ -513,7 +565,14 @@ class ShortenerHandler(BaseHTTPRequestHandler):
     server: ShortenerHTTPServer
 
     def parse_request(self) -> bool:
+        self.request_id = str(uuid.uuid4())
+        self.actor = "anonymous"
         parsed = super().parse_request()
+        if not parsed:
+            return False
+        supplied_request_id = self.headers.get("X-Request-ID", "")
+        if re.fullmatch(r"[A-Za-z0-9._-]{1,64}", supplied_request_id):
+            self.request_id = supplied_request_id
         supplied = self.headers.get("X-Correlation-ID", "")
         self.correlation_id = (
             supplied
@@ -522,6 +581,10 @@ class ShortenerHandler(BaseHTTPRequestHandler):
         )
         return parsed
 
+    def send_response(self, code: int, message: str | None = None) -> None:
+        super().send_response(code, message)
+        self.send_header("X-Request-ID", getattr(self, "request_id", str(uuid.uuid4())))
+
     def log_message(self, format: str, *args: object) -> None:
         LOG.info(
             "http_request",
@@ -529,6 +592,8 @@ class ShortenerHandler(BaseHTTPRequestHandler):
                 "correlation_id": getattr(self, "correlation_id", "system"),
                 "event_name": "http_request",
                 "client": self.client_address[0],
+                "request_id": getattr(self, "request_id", "system"),
+                "actor": getattr(self, "actor", "anonymous"),
             },
         )
 
@@ -541,8 +606,28 @@ class ShortenerHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _limited(self) -> bool:
-        if self.server.service.limiter.allow(self.client_address[0]):
+    def _limited(self, *, protected: bool = False) -> bool:
+        service = self.server.service
+        supplied = self.headers.get_all("X-API-Key", [])
+        tier = None
+        if len(supplied) == 1:
+            for key, configured_tier in service.api_keys.items():
+                if secrets.compare_digest(supplied[0].encode("utf-8"), key.encode("utf-8")):
+                    tier = configured_tier
+        if protected and ((supplied and tier is None) or (service.require_api_key and tier is None)):
+            if not service.limiter.allow(self.client_address[0]):
+                self._json(HTTPStatus.TOO_MANY_REQUESTS, {"error": "rate limit exceeded"})
+                return True
+            self._json(HTTPStatus.UNAUTHORIZED, {"error": "invalid_api_key"})
+            return True
+        if tier is not None:
+            identity = hashlib.sha256(supplied[0].encode("utf-8")).hexdigest()
+            self.actor = "api_key:" + tier + ":" + identity[:12]
+            limiter = service.tier_limiters[tier]
+        else:
+            identity = self.client_address[0]
+            limiter = service.limiter
+        if limiter.allow(identity):
             return False
         self._json(HTTPStatus.TOO_MANY_REQUESTS, {"error": "rate limit exceeded"})
         return True
@@ -565,9 +650,9 @@ class ShortenerHandler(BaseHTTPRequestHandler):
         return payload
 
     def do_GET(self) -> None:
-        if self._limited():
-            return
         path = unquote(urlsplit(self.path).path)
+        if self._limited(protected=path.startswith("/stats/")):
+            return
         if path == "/health":
             payload: dict[str, object] = {"status": "ok"}
             if parse_qs(urlsplit(self.path).query).get("analytics") == ["1"]:
@@ -602,7 +687,7 @@ class ShortenerHandler(BaseHTTPRequestHandler):
             self._json(HTTPStatus.GONE, {"error": "short URL has expired"})
             return
         try:
-            validate_target_url(record.target_url)
+            self.server.service.validate_destination(record.target_url)
         except RequestError:
             LOG.warning(
                 "stored_destination_rejected",
@@ -610,6 +695,8 @@ class ShortenerHandler(BaseHTTPRequestHandler):
                     "correlation_id": self.correlation_id,
                     "event_name": "stored_destination_rejected",
                     "code": code,
+                    "request_id": self.request_id,
+                    "actor": self.actor,
                 },
             )
             self._json(HTTPStatus.GONE, {"error": "destination is no longer permitted"})
@@ -622,9 +709,9 @@ class ShortenerHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_POST(self) -> None:
-        if self._limited():
-            return
         path = urlsplit(self.path).path
+        if self._limited(protected=path in {"/shorten", "/shorten/batch"}):
+            return
         if path not in {"/shorten", "/shorten/batch"}:
             self._json(HTTPStatus.NOT_FOUND, {"error": "route not found"})
             return
@@ -652,6 +739,8 @@ class ShortenerHandler(BaseHTTPRequestHandler):
                 extra={
                     "correlation_id": self.correlation_id,
                     "event_name": "database_write_failed",
+                    "request_id": self.request_id,
+                    "actor": self.actor,
                 },
             )
             self._json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "storage unavailable"})
@@ -673,8 +762,17 @@ def create_server(
     *,
     rate: float = 10.0,
     burst: float = 60.0,
+    api_keys: dict[str, str] | None = None,
+    require_api_key: bool = False,
+    blocked_domains: set[str] | None = None,
+    max_ttl_seconds: int = 2_592_000,
+    default_ttl_seconds: int | None = None,
 ) -> tuple[ShortenerHTTPServer, ShortenerService]:
-    service = ShortenerService(database, rate=rate, burst=burst)
+    service = ShortenerService(
+        database, rate=rate, burst=burst, api_keys=api_keys,
+        require_api_key=require_api_key, blocked_domains=blocked_domains,
+        max_ttl_seconds=max_ttl_seconds, default_ttl_seconds=default_ttl_seconds,
+    )
     try:
         server = ShortenerHTTPServer((host, port), service)
     except Exception:
@@ -696,7 +794,19 @@ def main() -> None:
     database = os.environ.get("SHORTENER_DATABASE", "shortener.sqlite3")
     rate = float(os.environ.get("RATE_LIMIT_PER_SECOND", "10"))
     burst = float(os.environ.get("RATE_LIMIT_BURST", "60"))
-    server, service = create_server(host, port, database, rate=rate, burst=burst)
+    keys = json.loads(os.environ.get("SHORTENER_API_KEYS", "{}"))
+    require_key_value = os.environ.get("REQUIRE_API_KEY", "false").lower()
+    if require_key_value not in {"true", "false"}:
+        raise ValueError("REQUIRE_API_KEY must be true or false")
+    blocked = {domain.strip() for domain in os.environ.get("BLOCKED_DOMAINS", "").split(",") if domain.strip()}
+    maximum = int(os.environ.get("MAX_TTL_SECONDS", "2592000"))
+    default_ttl_value = os.environ.get("DEFAULT_TTL_SECONDS")
+    default_ttl = int(default_ttl_value) if default_ttl_value is not None else None
+    server, service = create_server(
+        host, port, database, rate=rate, burst=burst, api_keys=keys,
+        require_api_key=require_key_value == "true", blocked_domains=blocked,
+        max_ttl_seconds=maximum, default_ttl_seconds=default_ttl,
+    )
     LOG.info(
         "shortener_started",
         extra={

@@ -398,5 +398,153 @@ class BufferedAnalyticsTests(unittest.TestCase):
             release.set()
 
 
+class EnterpriseTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.server, self.service = create_server(
+            "127.0.0.1", 0, Path(self.temporary.name) / "enterprise.sqlite",
+            rate=1000, burst=1000,
+            api_keys={"test-standard": "standard", "test-enterprise": "enterprise"},
+            require_api_key=True, blocked_domains={"Blocked.Test."},
+            max_ttl_seconds=60,
+        )
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        self.opener = urllib.request.build_opener(NoRedirect)
+        self.base = "http" + "://127.0.0.1:" + str(self.server.server_port)
+        self.validator = patch("app.validate_target_url", side_effect=lambda value: value)
+        self.validator.start()
+
+    def tearDown(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+        self.thread.join(timeout=2)
+        self.service.close()
+        self.validator.stop()
+        self.temporary.cleanup()
+
+    def request(self, path: str, *, key: str | None = None, payload: dict | None = None,
+                request_id: str | None = None) -> tuple[int, dict[str, str], dict]:
+        headers = {}
+        if key is not None:
+            headers["X-API-Key"] = key
+        if request_id is not None:
+            headers["X-Request-ID"] = request_id
+        data = json.dumps(payload).encode() if payload is not None else None
+        request = urllib.request.Request(self.base + path, data=data, headers=headers)
+        try:
+            response = self.opener.open(request, timeout=3)
+        except urllib.error.HTTPError as error:
+            response = error
+        with response:
+            body = response.read()
+            return response.status, dict(response.headers.items()), json.loads(body) if body else {}
+
+    def test_auth_protects_write_and_stats_but_not_public_routes(self) -> None:
+        for path, payload in (
+            ("/shorten", {"url": public_url()}),
+            ("/shorten/batch", {"items": [{"url": public_url()}]}),
+            ("/stats/anycode", None),
+        ):
+            for key in (None, "invalid"):
+                status, _, body = self.request(path, key=key, payload=payload)
+                self.assertEqual((status, body), (401, {"error": "invalid_api_key"}))
+        status, _, created = self.request(
+            "/shorten", key="test-standard", payload={"url": public_url(), "alias": "enterprise1"}
+        )
+        self.assertEqual(status, 201)
+        self.assertEqual(self.request("/enterprise1")[0], 302)
+        self.assertEqual(self.request("/health")[0], 200)
+        self.assertEqual(self.request("/stats/" + created["code"], key="test-enterprise")[0], 200)
+
+    def test_optional_auth_rejects_bad_supplied_key(self) -> None:
+        self.service.require_api_key = False
+        self.assertEqual(self.request("/stats/missing")[0], 404)
+        self.assertEqual(self.request("/stats/missing", key="bad")[0], 401)
+
+    def test_tiers_have_independent_key_buckets(self) -> None:
+        self.service.tier_limiters = {
+            "standard": TokenBucket(rate=0.01, capacity=1),
+            "enterprise": TokenBucket(rate=0.05, capacity=5),
+        }
+        self.assertEqual(self.request("/health", key="test-standard")[0], 200)
+        self.assertEqual(self.request("/health", key="test-standard")[0], 429)
+        for _ in range(5):
+            self.assertEqual(self.request("/health", key="test-enterprise")[0], 200)
+        self.assertEqual(self.request("/health", key="test-enterprise")[0], 429)
+        self.assertEqual(self.request("/health")[0], 200)
+
+    def test_blocklist_exact_subdomain_and_redirect(self) -> None:
+        for hostname in ("blocked.test", "Sub.Blocked.Test."):
+            status, _, body = self.request(
+                "/shorten", key="test-standard",
+                payload={"url": "https" + "://" + hostname + "/"},
+            )
+            self.assertEqual((status, body), (400, {"error": "blocked_domain"}))
+        status, _, body = self.request(
+            "/shorten", key="test-standard",
+            payload={"url": "https" + "://notblocked.test/", "alias": "blocked1"},
+        )
+        self.assertEqual(status, 201)
+        self.service.blocked_domains.add("notblocked.test")
+        self.assertEqual(self.request("/blocked1")[0], 410)
+
+    def test_existing_url_checks_are_still_enforced(self) -> None:
+        with patch("app.validate_target_url", wraps=validate_target_url):
+            for value in ("https" + "://127.0.0.1/", "file" + ":/tmp/test"):
+                status, _, _ = self.request(
+                    "/shorten", key="test-standard", payload={"url": value}
+                )
+                self.assertEqual(status, 400)
+
+    def test_ttl_limit_default_and_batch(self) -> None:
+        for ttl in (0, -1, 61):
+            status, _, body = self.request(
+                "/shorten", key="test-standard",
+                payload={"url": public_url(), "ttl_seconds": ttl},
+            )
+            self.assertEqual((status, body), (400, {"error": "ttl_exceeded"}))
+        status, _, body = self.request(
+            "/shorten", key="test-standard", payload={"url": public_url()}
+        )
+        self.assertEqual(status, 201)
+        self.assertIsNone(body["expires_at"])
+        self.service.default_ttl_seconds = 60
+        status, _, body = self.request(
+            "/shorten/batch", key="test-standard", payload={"items": [
+                {"url": public_url()}, {"url": public_url(), "ttl_seconds": 61}
+            ]}
+        )
+        self.assertEqual(status, 200)
+        self.assertIsNotNone(body["results"][0]["expires_at"])
+        self.assertEqual(body["results"][1]["error"], "ttl_exceeded")
+
+    def test_request_id_echo_and_structured_actor_without_secret(self) -> None:
+        from app import JSONLogFormatter
+        with self.assertLogs("url_shortener", level="INFO") as logs:
+            status, headers, _ = self.request(
+                "/stats/missing", key="test-enterprise", request_id="request-123"
+            )
+        self.assertEqual(status, 404)
+        self.assertEqual(headers["X-Request-ID"], "request-123")
+        formatted = JSONLogFormatter().format(logs.records[0])
+        record = json.loads(formatted)
+        self.assertEqual(record["request_id"], "request-123")
+        self.assertTrue(record["actor"].startswith("api_key:enterprise:"))
+        self.assertNotIn("test-enterprise", formatted)
+        _, headers, _ = self.request("/health", request_id="bad value")
+        self.assertNotEqual(headers["X-Request-ID"], "bad value")
+        self.assertTrue(headers["X-Request-ID"])
+        status, headers, _ = self.request("/stats/missing", request_id="missing-key")
+        self.assertEqual(status, 401)
+        self.assertEqual(headers["X-Request-ID"], "missing-key")
+
+    def test_invalid_security_configuration_fails(self) -> None:
+        with self.assertRaises(ValueError):
+            ShortenerService(Path(self.temporary.name) / "bad", require_api_key=True)
+        with self.assertRaises(ValueError):
+            ShortenerService(Path(self.temporary.name) / "bad", max_ttl_seconds=60, default_ttl_seconds=61)
+
+
 if __name__ == "__main__":
     unittest.main()
