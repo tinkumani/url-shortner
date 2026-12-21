@@ -40,12 +40,13 @@ public final class Engine {
             IMPLEMENTATION, Set.of(ARCHITECTURE), TESTING, Set.of(IMPLEMENTATION),
             DOCUMENTATION, Set.of(ARCHITECTURE), RELEASE_READINESS, Set.of(TESTING, DOCUMENTATION));
     private final Path target, artifacts;
-    private final Agent agent;
+    private final Agent agent, fallback;
     private final Human human;
     private final TestRunner testRunner;
     private final Telemetry telemetry;
     private final boolean ambiguous;
-    private final Object testIntegrityLock = new Object();
+    private final Object testIntegrityLock;
+    private final String approver, approvalNote;
     private Map<String, String> initialTestBaselines = Map.of();
     private Map<String, String> expectedTestFiles = Map.of();
     private Model.RunState state = Model.RunState.initial();
@@ -53,14 +54,26 @@ public final class Engine {
 
     public Engine(Path target, Path runDirectory, Agent agent, Human human,
                   TestRunner testRunner, boolean ambiguous) throws IOException {
+        this(target, runDirectory, agent, null, human, testRunner, ambiguous,
+                System.getenv("USER"), null, new Object());
+    }
+
+    public Engine(Path target, Path runDirectory, Agent agent, Agent fallback, Human human,
+                  TestRunner testRunner, boolean ambiguous, String approver, String approvalNote,
+                  Object targetLock) throws IOException {
+        if (approver == null || approver.isBlank()) throw new IllegalArgumentException("approver identity is required");
         this.target = target.toAbsolutePath().normalize();
         this.artifacts = runDirectory.toAbsolutePath().normalize().resolve("artifacts");
         if (artifacts.startsWith(this.target)) throw new IllegalArgumentException("run directory must be outside target");
         Files.createDirectories(artifacts);
         this.agent = agent;
+        this.fallback = fallback;
         this.human = human;
         this.testRunner = testRunner;
         this.ambiguous = ambiguous;
+        this.approver = approver;
+        this.approvalNote = approvalNote;
+        this.testIntegrityLock = java.util.Objects.requireNonNull(targetLock);
         this.telemetry = new Telemetry(runDirectory);
     }
 
@@ -157,24 +170,49 @@ public final class Engine {
         telemetry.audit("stage_started", "orchestrator", stage, Map.of());
         String feedback = null;
         long firstFailure = 0;
-        for (int attempt = 0; attempt <= MAX_RETRIES; attempt++) {
-            if (attempt > 0) telemetry.retry();
+        for (int attempt = 0; attempt <= MAX_RETRIES + (fallback == null ? 0 : 1); attempt++) {
+            boolean isFallback = attempt > MAX_RETRIES;
+            verifyTestIntegrity();
+            if (attempt > 0 && !isFallback) telemetry.retry();
+            if (isFallback) {
+                telemetry.fallback();
+                telemetry.audit("fallback_invoked", "orchestrator", stage, Map.of());
+            }
             telemetry.audit("attempt_started", "orchestrator", stage, Map.of("attempt", Integer.toString(attempt + 1)));
             try {
                 Map<Model.Stage, String> upstream = new EnumMap<>(Model.Stage.class);
                 for (Model.Stage dependency : DEPS.get(stage))
                     upstream.put(dependency, Files.readString(artifact(dependency)));
-                long started = System.nanoTime();
                 Output output;
-                try { output = agent.generate(stage, Map.copyOf(upstream), feedback); }
-                finally { telemetry.ai((System.nanoTime() - started) / 1e9); }
-                verifyTestIntegrity();
-                Guardrails.validateContent(output.content());
-                if (!output.files().isEmpty() && stage != IMPLEMENTATION && stage != TESTING)
-                    throw new Guardrails.PolicyException("files are not allowed in this stage");
-                applyFiles(stage, output.files());
-                if (stage == TESTING) runTestGate();
-                verifyTestIntegrity();
+                if (fallback == null) {
+                    output = generateAndValidate(agent, stage, upstream, feedback);
+                } else synchronized (testIntegrityLock) {
+                    Path attemptSnapshot;
+                    try { attemptSnapshot = Guardrails.snapshotDirectory(target); }
+                    catch (IOException e) { throw new SecurityException("cannot snapshot target", e); }
+                    Map<String, String> testsBefore = expectedTestFiles;
+                    boolean cleanup = true;
+                    try {
+                        output = generateAndValidate(isFallback ? fallback : agent, stage, upstream, feedback);
+                    } catch (Exception failure) {
+                        verifyTestIntegrityLocked();
+                        try {
+                            Guardrails.restoreSnapshot(attemptSnapshot, target);
+                            expectedTestFiles = testsBefore;
+                        } catch (Exception restore) {
+                            cleanup = false;
+                            failure.addSuppressed(restore);
+                            throw new SecurityException("attempt rollback failed; snapshot retained at "
+                                    + attemptSnapshot, failure);
+                        }
+                        throw failure;
+                    } finally {
+                        if (cleanup) {
+                            try { Guardrails.deleteTree(attemptSnapshot.getParent()); }
+                            catch (IOException error) { throw new SecurityException("attempt snapshot cleanup failed", error); }
+                        }
+                    }
+                }
                 StringBuilder recorded = new StringBuilder(output.content()).append('\n');
                 output.files().entrySet().stream().sorted(Map.Entry.comparingByKey())
                         .forEach(entry -> recorded.append(entry.getKey()).append(" sha256=")
@@ -194,12 +232,29 @@ public final class Engine {
                 if (firstFailure == 0) firstFailure = System.nanoTime();
                 feedback = e.getClass().getSimpleName() + ": " + e.getMessage();
                 telemetry.audit("attempt_failed", "orchestrator", stage, Map.of("error_type", e.getClass().getSimpleName()));
-                if (attempt == MAX_RETRIES) {
+                if (isFallback || (attempt == MAX_RETRIES && fallback == null)) {
                     status(stage, Model.Status.FAILED);
                     throw new IllegalStateException(stage + " exhausted retries", e);
                 }
+                if (fallback != null && e instanceof Guardrails.PolicyException) attempt = MAX_RETRIES;
             }
         }
+    }
+
+    private Output generateAndValidate(Agent selected, Model.Stage stage,
+                                       Map<Model.Stage, String> upstream, String feedback) throws Exception {
+        Output output;
+        long started = System.nanoTime();
+        try { output = selected.generate(stage, Map.copyOf(upstream), feedback); }
+        finally { telemetry.ai((System.nanoTime() - started) / 1e9); }
+        verifyTestIntegrity();
+        Guardrails.validateContent(output.content());
+        if (!output.files().isEmpty() && stage != IMPLEMENTATION && stage != TESTING && stage != DOCUMENTATION)
+            throw new Guardrails.PolicyException("files are not allowed in this stage");
+        applyFiles(stage, output.files());
+        if (stage == TESTING) runTestGate();
+        verifyTestIntegrity();
+        return output;
     }
 
     private void applyFiles(Model.Stage stage, Map<String, String> files) throws IOException {
@@ -214,6 +269,10 @@ public final class Engine {
                 boolean testFile = Guardrails.isTestFile(relative);
                 if ((stage == IMPLEMENTATION && testOutputPath) || (stage == TESTING && !testOutputPath))
                     throw new SecurityException("stage is not permitted to write this path");
+                if (stage == DOCUMENTATION && !entry.getKey().equals("openapi.yaml"))
+                    throw new Guardrails.PolicyException("documentation may write only openapi.yaml");
+                if (stage == IMPLEMENTATION && relative.equals(Path.of("openapi.yaml")))
+                    throw new Guardrails.PolicyException("openapi.yaml is reserved for documentation");
                 if (testFile) {
                     outputTestFiles.add(relative.toString());
                     if (stage == TESTING && !initialTestBaselines.containsKey(relative.toString())) {
@@ -277,7 +336,7 @@ public final class Engine {
             if (testFailure != null) failure.addSuppressed(testFailure);
             throw failure;
         }
-        if (testFailure != null) throw testFailure;
+        if (testFailure != null) throw new SecurityException("mandatory target tests failed", testFailure);
     }
 
     private void verifyTestIntegrity() {
@@ -337,6 +396,10 @@ public final class Engine {
         }
         String digest = after.get(stage);
         approved.put(stage, digest);
+        Map<String, String> approval = new HashMap<>();
+        approval.put("approver_id", approver);
+        if (approvalNote != null && !approvalNote.isBlank()) approval.put("note", approvalNote);
+        telemetry.audit("human_approved", "human", stage, approval);
         synchronized (this) {
             state = state.artifact(stage, digest).decision(new Model.Decision(stage, "human", "y", digest, Instant.now()));
         }

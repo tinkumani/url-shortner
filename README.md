@@ -24,7 +24,8 @@ use; global Maven is not required.
 
 The current workspace now has generated target sources and tests. The
 Java `TESTING` stage runs `./mvnw -f <target>/pom.xml -DfailIfNoTests=true
-test` after implementation and before release approval.
+test` after implementation and before release approval, and checks fresh
+Surefire reports for at least one executed, passing test.
 
 ### Java replay scenarios
 
@@ -61,13 +62,18 @@ Replay uses scenario-specific static templates: greenfield supplies the core
 API, brownfield adds batch shortening and buffered analytics, and ambiguous
 adds enterprise hardening. Replay does not synthesize code from edits. Existing
 tests are protected byte-for-byte; additional tests use separate files. Use a
-fresh run directory each time, because audits append.
+fresh run directory each time: an existing audit log is not reused.
 
 The ambiguous Java service accepts keys configured through
 `shortener.standard-api-key` and `shortener.enterprise-api-key`.
 `shortener.require-api-key` defaults to `false`; an invalid supplied key is
 always rejected. Supply credentials through approved external configuration,
-not source control. Redirect and health endpoints remain public.
+not source control. Creation and stats requests have process-local token
+buckets: enterprise keys get capacity 150 and refill 15 tokens/second;
+standard keys and anonymous IPs get capacity 30 and refill 3/second.
+Exhaustion returns 429; a full bucket registry returns 503. Redirects and
+health bypass rate limiting. The scenario-specific API contract is generated
+as `target-service/openapi.yaml`.
 
 Recorded Java artifacts, audit traces and metrics are available at
 [`runs/01_greenfield/`](./runs/01_greenfield/),
@@ -77,12 +83,21 @@ ambiguous audit records the requirements approval but **no drift event**.
 
 Live mode requires `AGENTIC_LIVE_COMMAND` set to the path of a trusted
 executable. The orchestrator invokes it with the stage name as its sole
-argument and sends scenario, direct upstream content, feedback and formatting
-instructions on stdin. For implementation/testing, it must output complete
-file blocks delimited by `@@file relative/path` and `@@end` on separate
-lines; other stages return plain text. The executable is not sandboxed and
-must not receive secrets or confidential source without authorization. Live
-output is not guaranteed correct or semantically adapted to edits.
+argument and sends scenario, direct upstream content, feedback, bounded target
+context and formatting instructions on stdin. For implementation/testing/documentation, it must output
+complete file blocks delimited by `@@file relative/path` and `@@end` on separate
+lines; documentation must produce only `openapi.yaml`. Other stages return
+plain text. The executable is not sandboxed. Filtering and redaction are best effort:
+inspect the target and use only a trusted, authorized provider. Live output
+is not guaranteed correct or semantically adapted to edits.
+
+To opt into one Java fallback attempt, add
+`--allow-fallback --fallback-command ./trusted-provider` to `-Dexec.args`;
+the command must be an executable implementing the same live-provider
+protocol. Add `--approver NAME` and optionally `--approval-note NOTE` to
+record approval metadata; otherwise the approver defaults to `$USER`. With
+fallback enabled, target-affecting Java attempts serialize for snapshot
+isolation. Even a replay run can invoke the configured live fallback.
 
 ### Run the Java service
 
@@ -125,7 +140,7 @@ python3 -m unittest discover -s orchestrator/tests -v
 
 Run the service suite from its directory because its tests import `app`.
 The testing node executes `unittest` against the target after implementation;
-failures, timeouts, and zero discovered tests fail the gate.
+failures, timeouts, zero discovered tests, and all-skipped suites fail the gate.
 
 ## Replay the three Python scenarios
 
@@ -173,17 +188,20 @@ architecture, and release gates; inspect
 downstream stages have run. Replay outputs remain static after edits.
 
 For each run, the selected run directory contains `artifacts/`,
-`audit_trace.jsonl`, and `metrics.json`. Use a fresh directory per run: audit
-events append while metrics and artifacts are overwritten.
+`audit_trace.jsonl`, and `metrics.json`. Use a fresh directory per run: an
+existing audit log is never appended to by a new run.
 
 ## Python live scenarios
 
 Live mode sends prompts to a provider and can replace target files. It does
-not load the fixture or automatically provide the target source tree to the
-agent. It passes the requirement and direct upstream artifacts, so results
-may differ from replay and are not guaranteed to adapt to edits. Review
-outputs and independently review test results. Use a disposable workspace and do not
-send confidential code or secrets to a provider.
+not load the fixture. Alongside the requirement and direct upstream artifacts
+it supplies bounded target text context, except at release readiness. Context
+is sorted, limited to 16 KiB per file and 64 KiB overall, and marked when
+truncated. Common secret/configuration files and recognizable secret
+assignments are excluded or redacted, but this is not a confidentiality
+guarantee. Inspect the target first and use only trusted, authorized providers;
+do not send confidential code or secrets to a provider. Results may differ
+from replay and are not guaranteed to adapt to edits.
 
 For the API provider, configure `ORCHESTRATOR_LLM_API_URL` (a public HTTPS
 chat-completions endpoint), `ORCHESTRATOR_LLM_API_KEY`, and optionally
@@ -209,8 +227,26 @@ python3 -m orchestrator.main --mode live --provider api --requirements-ambiguous
 ```
 
 The copies represent the **current** service, not historical scenario
-baselines. The CLI has no automatic service-code ingestion; its testing gate
-executes the target's `unittest` suite.
+baselines. The testing gate executes the target's `unittest` suite.
+
+### Optional fallback and approvals
+
+Fallback is disabled unless explicitly enabled and configured. In Python,
+`--allow-fallback --fallback-provider copilot` permits a single fallback
+attempt after primary attempts are exhausted or output policy rejects an
+attempt; use `api` instead of `copilot` only with the approved API environment.
+The configured adapter must be available; enabling fallback can make an
+otherwise offline replay invoke a live provider.
+Integrity failures, human rejection, and unsafe recovery fail closed. Specify
+`--approver NAME` and optionally `--approval-note NOTE` to record approval
+metadata; otherwise the approver defaults to `$USER`. Approval notes are kept
+in the audit log, so do not include sensitive information.
+
+New runs write a hash-chained `audit_trace.jsonl` and `metrics.json` including
+`fallback_count`. Historical unchained logs are retained unchanged and are
+classified as `legacy_unchained` by the verifier. The chain is unkeyed: without
+an external trusted checkpoint it cannot authenticate an approver or detect
+complete log replacement or tail truncation.
 
 ## Run and exercise the Python service
 

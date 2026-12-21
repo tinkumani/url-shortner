@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import os
+import shutil
 import sys
 import uuid
 from pathlib import Path
@@ -46,11 +48,30 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--api-endpoint", help="HTTPS chat-completions endpoint for live API mode.")
     parser.add_argument("--model", help="Model name for live API mode.")
+    parser.add_argument("--allow-fallback", action="store_true", help="Enable one fallback attempt.")
+    parser.add_argument("--fallback-provider", choices=("api", "copilot"))
+    parser.add_argument("--approver", default=os.environ.get("USER"), help="Approver identity.")
+    parser.add_argument("--approval-note", help="Optional note recorded on approvals.")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if args.allow_fallback != bool(args.fallback_provider):
+        parser.error("--allow-fallback and --fallback-provider must be specified together")
+    if args.fallback_provider == "copilot" and not shutil.which("copilot"):
+        parser.error("fallback provider requires the Copilot CLI on PATH")
+    if args.fallback_provider == "api" and (
+        not (args.api_endpoint or os.environ.get("ORCHESTRATOR_LLM_API_URL"))
+        or not os.environ.get("ORCHESTRATOR_LLM_API_KEY")
+    ):
+        parser.error("API fallback requires an endpoint and ORCHESTRATOR_LLM_API_KEY")
+    if not args.approver or not args.approver.strip():
+        parser.error("--approver or USER is required")
+    if (args.run_dir / "audit_trace.jsonl").exists():
+        print("Run failed safely: audit log already exists; choose a fresh run directory.", file=sys.stderr)
+        return 1
     run_id = str(uuid.uuid4())
     correlation_id = str(uuid.uuid4())
     args.target = args.target.absolute()
@@ -75,9 +96,16 @@ def main(argv: list[str] | None = None) -> int:
                 endpoint=args.api_endpoint,
                 model=args.model,
             )
+        fallback = (
+            LiveAgent(args.fallback_provider, correlation_id, endpoint=args.api_endpoint, model=args.model)
+            if args.allow_fallback else None
+        )
         orchestrator = Orchestrator(
             state,
             agent,
+            fallback_agent=fallback,
+            approver_id=args.approver,
+            approval_note=args.approval_note,
             requirements_ambiguous=(
                 args.requirements_ambiguous or "[AMBIGUOUS]" in args.requirement
             ),

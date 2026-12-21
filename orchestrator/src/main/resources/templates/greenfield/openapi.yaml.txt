@@ -1,0 +1,140 @@
+openapi: 3.0.3
+info:
+  title: URL Shortener API
+  version: 1.0.0
+  description: >-
+    Process-local request limits apply to creation and stats. Configured
+    enterprise keys have a capacity of 150 and refill at 15 requests/second;
+    configured standard keys and anonymous remote IPs have a capacity of 30
+    and refill at 3 requests/second. Invalid keys
+    are treated as anonymous. Redirects and health are not rate limited.
+paths:
+  /shorten:
+    post:
+      parameters:
+        - $ref: '#/components/parameters/ApiKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CreateRequest'
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Created'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/StateFull'
+  /stats/{code}:
+    get:
+      parameters:
+        - $ref: '#/components/parameters/Code'
+        - $ref: '#/components/parameters/ApiKey'
+      responses:
+        '200':
+          description: Click count
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [code, clickCount]
+                properties:
+                  code: {type: string}
+                  clickCount: {type: integer, format: int64}
+        '404': {description: Code not found}
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/StateFull'
+  /{code}:
+    get:
+      parameters:
+        - $ref: '#/components/parameters/Code'
+      responses:
+        '302':
+          description: Temporary redirect to validated destination
+          headers:
+            Location:
+              schema: {type: string, format: uri}
+            Cache-Control:
+              schema: {type: string}
+        '404': {description: Code not found}
+        '410':
+          description: Expired or destination rejected
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+  /health:
+    get:
+      responses:
+        '200':
+          description: Service health
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: {type: string, enum: [ok]}
+components:
+  parameters:
+    Code:
+      name: code
+      in: path
+      required: true
+      schema: {type: string}
+    ApiKey:
+      name: X-API-Key
+      in: header
+      required: false
+      description: Optional configured key used to select a rate-limit tier; not authentication.
+      schema: {type: string}
+  responses:
+    BadRequest:
+      description: Invalid request or URL
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+    RateLimited:
+      description: Request quota exhausted
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example: {error: rate_limit_exceeded}
+    StateFull:
+      description: Rate-limit state is full; retry later
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Error'
+          example: {error: rate_limit_state_full}
+  schemas:
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error: {type: string}
+    CreateRequest:
+      type: object
+      required: [url]
+      properties:
+        url: {type: string, format: uri, description: Public HTTPS destination}
+        ttlSeconds: {type: integer, format: int64, nullable: true, minimum: 1, maximum: 31536000}
+    Created:
+      type: object
+      required: [code, targetUrl, createdAt, expiresAt]
+      properties:
+        code: {type: string}
+        targetUrl: {type: string, format: uri}
+        createdAt: {type: string, format: date-time}
+        expiresAt: {type: string, format: date-time, nullable: true}

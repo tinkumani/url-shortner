@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import io
+import hashlib
 import os
 import subprocess
 import sys
@@ -15,6 +16,7 @@ from typing import Any
 from unittest.mock import patch
 
 from orchestrator.agents import LiveAgent, ReplayAgent
+from orchestrator.context import target_context
 from orchestrator.engine import HITLReply, Orchestrator
 from orchestrator.guardrails import (
     PolicyViolation,
@@ -25,6 +27,7 @@ from orchestrator.guardrails import (
 )
 from orchestrator.main import build_parser, main
 from orchestrator.state import NODE_DEPENDENCIES, PARALLEL_NODES, NodeStatus, RunState
+from orchestrator.telemetry import Telemetry
 
 
 PROJECT_DIR = Path(__file__).resolve().parents[1]
@@ -298,6 +301,20 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Run the staged service orchestrator.", result.stdout)
 
+    def test_cli_rejects_unavailable_fallback_provider(self) -> None:
+        with (
+            patch("orchestrator.main.shutil.which", return_value=None),
+            redirect_stderr(io.StringIO()),
+            self.assertRaises(SystemExit),
+        ):
+            main(["--allow-fallback", "--fallback-provider", "copilot"])
+        with (
+            patch.dict(os.environ, {"ORCHESTRATOR_LLM_API_URL": "", "ORCHESTRATOR_LLM_API_KEY": ""}),
+            redirect_stderr(io.StringIO()),
+            self.assertRaises(SystemExit),
+        ):
+            main(["--allow-fallback", "--fallback-provider", "api"])
+
     def test_cli_replay_creates_target_and_writes_telemetry(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -507,6 +524,215 @@ class OrchestratorTests(unittest.TestCase):
             with patch("orchestrator.engine.subprocess.run", side_effect=subprocess.TimeoutExpired("tests", 120)):
                 with self.assertRaisesRegex(PolicyViolation, "timed out"):
                     orchestrator._run_target_tests()
+            (tests / "test_failure.py").unlink()
+            (tests / "test_skipped.py").write_text(
+                "import unittest\nclass Skipped(unittest.TestCase):\n"
+                "    @unittest.skip('skip')\n    def test_skip(self): pass\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(PolicyViolation, "Zero tests executed"):
+                orchestrator._run_target_tests()
+
+    def test_audit_chain_and_legacy_classification(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary, redirect_stderr(io.StringIO()):
+            root = Path(temporary)
+            telemetry = Telemetry(root, "run", "correlation")
+            telemetry.audit("first")
+            telemetry.audit("second")
+            lines = telemetry.audit_path.read_bytes().splitlines(keepends=True)
+            self.assertEqual(json.loads(lines[0])["prev_hash"], "0" * 64)
+            self.assertEqual(json.loads(lines[1])["prev_hash"], hashlib.sha256(lines[0]).hexdigest())
+            self.assertEqual(Telemetry.verify_audit(telemetry.audit_path), "valid")
+            telemetry.audit_path.write_bytes(lines[0].replace(b'"first"', b'"altered"') + lines[1])
+            with self.assertRaisesRegex(ValueError, "hash mismatch"):
+                Telemetry.verify_audit(telemetry.audit_path)
+            legacy = root / "legacy.jsonl"
+            legacy.write_text('{"event":"old"}\n', encoding="utf-8")
+            self.assertEqual(Telemetry.verify_audit(legacy), "legacy_unchained")
+            with self.assertRaises(FileExistsError):
+                Telemetry(root, "other", "correlation").audit("another")
+
+    def test_target_context_is_bounded_sorted_and_scrubbed(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            target = Path(temporary)
+            (target / "a.py").write_text(
+                "API_KEY='example-value'\nSERVICE_PASSWORD='example-password'\nprint('safe')\n",
+                encoding="utf-8",
+            )
+            (target / "z.py").write_text("z\n" * 9000, encoding="utf-8")
+            (target / ".env").write_text("private", encoding="utf-8")
+            (target / "my_secret.py").write_text("private", encoding="utf-8")
+            (target / "link.py").symlink_to(target / "a.py")
+            for index in range(10):
+                (target / f"m{index}.md").write_text("content\n" * 2000, encoding="utf-8")
+            result = target_context(target)
+            self.assertLessEqual(len(result.encode("utf-8")), 64 * 1024)
+            self.assertIn("=== TARGET FILE: a.py ===", result)
+            self.assertIn("[REDACTED]", result)
+            self.assertNotIn("example-value", result)
+            self.assertNotIn("example-password", result)
+            self.assertNotIn("my_secret", result)
+            self.assertNotIn("link.py", result)
+            self.assertIn("[TRUNCATED_CONTEXT_BUDGET]", result)
+            self.assertIn("[TRUNCATED: 64KB CONTEXT BUDGET REACHED]", result)
+            self.assertEqual(result, target_context(target))
+
+    def test_fallback_recovers_policy_failure_and_records_approver(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary, redirect_stderr(io.StringIO()):
+            state = self.make_state(Path(temporary))
+            tests = state.target / "tests"
+            tests.mkdir()
+            (tests / "test_ok.py").write_text(
+                "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\n",
+                encoding="utf-8",
+            )
+            primary = FakeAgent({"implementation": json.dumps({"files": {"../escape": "bad"}})})
+            fallback = FakeAgent({"implementation": json.dumps({"files": {"safe.txt": "ok"}})})
+            Orchestrator(state, primary, ScriptedHITL(), fallback_agent=fallback,
+                         approver_id="reviewer", approval_note="approved").run()
+            self.assertEqual(fallback.calls, {"implementation": 1})
+            self.assertEqual((state.target / "safe.txt").read_text(), "ok")
+            self.assertEqual(state.telemetry.metrics()["fallback_count"], 1)
+            records = [json.loads(line) for line in state.telemetry.audit_path.read_text().splitlines()]
+            self.assertEqual(sum(event["event"] == "fallback_invoked" for event in records), 1)
+            approvals = [event for event in records if event["event"] == "human_approved"]
+            self.assertTrue(all(event["approver_id"] == "reviewer" and event["note"] == "approved"
+                                for event in approvals))
+            self.assertEqual(Telemetry.verify_audit(state.telemetry.audit_path), "valid")
+
+    def test_fallback_after_retries_and_failure_rolls_back(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary, redirect_stderr(io.StringIO()):
+            state = self.make_state(Path(temporary))
+            existing = state.target / "keep.txt"
+            existing.write_text("before", encoding="utf-8")
+            primary = FakeAgent(fail={"requirements": 4})
+            fallback = FakeAgent(fail={"requirements": 1})
+            with self.assertRaisesRegex(RuntimeError, "injected requirements"):
+                Orchestrator(state, primary, ScriptedHITL(), fallback_agent=fallback).run()
+            self.assertEqual(primary.calls["requirements"], 4)
+            self.assertEqual(fallback.calls["requirements"], 1)
+            self.assertEqual(existing.read_text(), "before")
+            self.assertTrue(state.safe_stop)
+            self.assertEqual(state.telemetry.metrics()["fallback_count"], 1)
+
+    def test_fallback_succeeds_after_retry_exhaustion(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary, redirect_stderr(io.StringIO()):
+            state = self.make_state(Path(temporary))
+            tests = state.target / "tests"
+            tests.mkdir()
+            (tests / "test_ok.py").write_text(
+                "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\n",
+                encoding="utf-8",
+            )
+            primary = FakeAgent(fail={"requirements": 4})
+            fallback = FakeAgent()
+            Orchestrator(state, primary, ScriptedHITL(), fallback_agent=fallback).run()
+            self.assertEqual(primary.calls["requirements"], 4)
+            self.assertEqual(fallback.calls, {"requirements": 1})
+            self.assertIn("injected requirements", fallback.feedback["requirements"][0])
+            self.assertEqual(state.telemetry.metrics()["retry_count"], 3)
+            self.assertEqual(state.telemetry.metrics()["fallback_count"], 1)
+
+    def test_fallback_restores_partial_primary_mutations(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary, redirect_stderr(io.StringIO()):
+            state = self.make_state(Path(temporary))
+            tests = state.target / "tests"
+            tests.mkdir()
+            (tests / "test_ok.py").write_text(
+                "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\n",
+                encoding="utf-8",
+            )
+            class PartialAgent(FakeAgent):
+                def generate(self, node: str, **kwargs: Any) -> str:
+                    if node == "implementation":
+                        (state.target / "unvalidated.txt").write_text("bad", encoding="utf-8")
+                    return super().generate(node, **kwargs)
+            primary = PartialAgent(fail={"implementation": 4})
+            fallback = FakeAgent({"implementation": json.dumps({"files": {"safe.txt": "ok"}})})
+            Orchestrator(state, primary, ScriptedHITL(), fallback_agent=fallback).run()
+            self.assertFalse((state.target / "unvalidated.txt").exists())
+            self.assertEqual((state.target / "safe.txt").read_text(), "ok")
+
+    def test_failed_mandatory_tests_never_invoke_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary, redirect_stderr(io.StringIO()):
+            state = self.make_state(Path(temporary))
+            tests = state.target / "tests"
+            tests.mkdir()
+            (tests / "test_failure.py").write_text(
+                "import unittest\nclass T(unittest.TestCase):\n"
+                "    def test_failure(self): self.fail('expected failure')\n",
+                encoding="utf-8",
+            )
+            fallback = FakeAgent()
+            with self.assertRaisesRegex(PolicyViolation, "Target tests failed"):
+                Orchestrator(state, FakeAgent(), ScriptedHITL(), fallback_agent=fallback).run()
+            self.assertEqual(fallback.calls, {})
+            self.assertEqual(state.telemetry.metrics()["fallback_count"], 0)
+            self.assertTrue(state.safe_stop)
+
+    def test_integrity_violation_never_invokes_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary, redirect_stderr(io.StringIO()):
+            state = self.make_state(Path(temporary))
+            tests = state.target / "tests"
+            tests.mkdir()
+            existing = tests / "test_ok.py"
+            original = "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\n"
+            existing.write_text(original, encoding="utf-8")
+            class TamperingAgent(FakeAgent):
+                def generate(self, node: str, **kwargs: Any) -> str:
+                    if node == "implementation":
+                        existing.unlink()
+                    return super().generate(node, **kwargs)
+            fallback = FakeAgent()
+            with self.assertRaisesRegex(PolicyViolation, "changed or deleted|test file must be a regular file"):
+                Orchestrator(state, TamperingAgent(), ScriptedHITL(), fallback_agent=fallback).run()
+            self.assertEqual(existing.read_text(), original)
+            self.assertEqual(fallback.calls, {})
+            self.assertEqual(state.telemetry.metrics()["fallback_count"], 0)
+            self.assertFalse(list(state.target.parent.glob(".orchestrator-snapshot-*")))
+
+    def test_agent_cannot_add_unvalidated_tests_directly(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary, redirect_stderr(io.StringIO()):
+            state = self.make_state(Path(temporary))
+            tests = state.target / "tests"
+            tests.mkdir()
+            existing = tests / "test_ok.py"
+            existing.write_text(
+                "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\n",
+                encoding="utf-8",
+            )
+            class AddingAgent(FakeAgent):
+                def generate(self, node: str, **kwargs: Any) -> str:
+                    if node == "implementation":
+                        (tests / "test_hidden.py").write_text("pass\n", encoding="utf-8")
+                    return super().generate(node, **kwargs)
+            fallback = FakeAgent()
+            with self.assertRaisesRegex(PolicyViolation, "added unexpectedly"):
+                Orchestrator(state, AddingAgent(), ScriptedHITL(), fallback_agent=fallback).run()
+            self.assertFalse((tests / "test_hidden.py").exists())
+            self.assertEqual(fallback.calls, {})
+
+    def test_live_context_reaches_only_requested_stages(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary, redirect_stderr(io.StringIO()):
+            state = self.make_state(Path(temporary))
+            state.mode = "live"
+            (state.target / "app.py").write_text("print('synthetic')\n", encoding="utf-8")
+            tests = state.target / "tests"
+            tests.mkdir()
+            (tests / "test_ok.py").write_text(
+                "import unittest\nclass T(unittest.TestCase):\n    def test_ok(self): pass\n",
+                encoding="utf-8",
+            )
+            prompts: dict[str, str] = {}
+            def provider(prompt: str) -> str:
+                node = prompt.split("\n", 1)[0].split(": ", 1)[1]
+                prompts[node] = prompt
+                return json.dumps({"files": {}}) if node == "implementation" else "# artifact"
+            with patch.object(LiveAgent, "_call_copilot", side_effect=provider):
+                Orchestrator(state, LiveAgent("copilot", state.correlation_id), ScriptedHITL()).run()
+            for node in ("requirements", "architecture", "implementation", "testing", "documentation"):
+                self.assertIn("=== TARGET FILE: app.py ===", prompts[node])
+            self.assertNotIn("=== TARGET FILE:", prompts["release_readiness"])
 
     def test_replay_and_live_outputs_share_integrity_gate_and_rollback(self) -> None:
         for mode in ("replay", "live"):

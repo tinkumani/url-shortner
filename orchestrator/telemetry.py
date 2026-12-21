@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import sys
 import threading
 from datetime import datetime, timezone
@@ -39,9 +40,12 @@ class Telemetry:
         self._first_pass_successes = 0
         self._retries = 0
         self._rollbacks = 0
+        self._fallbacks = 0
         self._recoveries: list[float] = []
         self._ai_latency = 0.0
         self._human_latency = 0.0
+        self._previous_hash = "0" * 64
+        self._audit_started = False
         run_dir.mkdir(parents=True, exist_ok=True)
 
     def audit(
@@ -62,13 +66,45 @@ class Telemetry:
         if node is not None:
             record["node"] = node
         record.update(fields)
-        line = json.dumps(record, sort_keys=True, default=str)
         with self._lock:
-            with self.audit_path.open("a", encoding="utf-8") as audit_file:
-                audit_file.write(line + "\n")
+            record["prev_hash"] = self._previous_hash
+            line = (json.dumps(record, sort_keys=True, default=str) + "\n").encode("utf-8")
+            with self.audit_path.open("r+b" if self._audit_started else "xb") as audit_file:
+                audit_file.seek(0, 2)
+                audit_file.write(line)
+            self._audit_started = True
+            self._previous_hash = hashlib.sha256(line).hexdigest()
         log_structured(self.correlation_id, event, run_id=self.run_id, actor=actor, **{
-            key: value for key, value in fields.items() if key not in {"content", "prompt"}
+            key: value for key, value in fields.items() if key not in {"content", "prompt", "note"}
         })
+
+    @staticmethod
+    def verify_audit(path: Path) -> str:
+        previous = "0" * 64
+        legacy = False
+        chained = False
+        with path.open("rb") as audit_file:
+            for line in audit_file:
+                if not line.endswith(b"\n"):
+                    raise ValueError("incomplete audit line")
+                try:
+                    record = json.loads(line)
+                except (ValueError, UnicodeDecodeError) as exc:
+                    raise ValueError("invalid audit record") from exc
+                if not isinstance(record, dict):
+                    raise ValueError("invalid audit record")
+                if "prev_hash" not in record:
+                    legacy = True
+                else:
+                    chained = True
+                    if record["prev_hash"] != previous:
+                        raise ValueError("audit hash mismatch")
+                if legacy and chained:
+                    raise ValueError("mixed chained and legacy audit records")
+                previous = hashlib.sha256(line).hexdigest()
+        if not (legacy or chained):
+            raise ValueError("empty audit log")
+        return "legacy_unchained" if legacy else "valid"
 
     def node_started(self) -> None:
         with self._lock:
@@ -86,6 +122,10 @@ class Telemetry:
     def rollback(self) -> None:
         with self._lock:
             self._rollbacks += 1
+
+    def fallback(self) -> None:
+        with self._lock:
+            self._fallbacks += 1
 
     def recovery(self, seconds: float) -> None:
         with self._lock:
@@ -117,6 +157,7 @@ class Telemetry:
                 "first_pass_successes": self._first_pass_successes,
                 "retry_count": self._retries,
                 "rollback_count": self._rollbacks,
+                "fallback_count": self._fallbacks,
                 "mttr_seconds": mttr,
                 "ai_latency_seconds": self._ai_latency,
                 "human_latency_seconds": self._human_latency,

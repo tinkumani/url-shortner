@@ -3,6 +3,7 @@ package com.agentic.orchestrator;
 import static com.agentic.orchestrator.Model.Stage.*;
 import static org.junit.jupiter.api.Assertions.*;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -240,5 +241,228 @@ class OrchestratorEngineTest {
         for (Model.Stage stage : new Model.Stage[] {ARCHITECTURE, IMPLEMENTATION, TESTING, DOCUMENTATION, RELEASE_READINESS})
             assertEquals(2, attempts.get(stage).get(), stage.name());
         assertTrue(Files.readString(run.resolve("audit_trace.jsonl")).contains("artifact_hash_drift"));
+    }
+
+    @Test void fallbackRestoresFailedAttemptAndUsesSamePolicies() throws Exception {
+        Path target = Files.createDirectory(temp.resolve("target"));
+        Files.writeString(target.resolve("original.txt"), "before");
+        AtomicInteger primary = new AtomicInteger(), secondary = new AtomicInteger();
+        Engine.Agent agent = (stage, upstream, feedback) -> {
+            if (stage == IMPLEMENTATION) {
+                primary.incrementAndGet();
+                Files.writeString(target.resolve("unvalidated.txt"), "discard me");
+                return Engine.Output.text("HTTP 301");
+            }
+            return Engine.Output.text(stage.name());
+        };
+        Engine.Agent fallback = (stage, upstream, feedback) -> {
+            secondary.incrementAndGet();
+            assertEquals(IMPLEMENTATION, stage);
+            assertTrue(feedback.contains("permanent redirect"));
+            assertFalse(Files.exists(target.resolve("unvalidated.txt")));
+            return new Engine.Output("safe", Map.of("src/main/java/example/Generated.java", "class Generated {}"));
+        };
+        Path run = temp.resolve("run");
+        Engine engine = new Engine(target, run, agent, fallback,
+                (stage, artifact) -> new Engine.Reply("y", null), () -> {}, false, "reviewer", "approved", new Object());
+        engine.run();
+        assertEquals(1, primary.get());
+        assertEquals(1, secondary.get());
+        assertEquals(1, engine.telemetry().fallbackCount());
+        assertFalse(Files.exists(target.resolve("unvalidated.txt")));
+        assertEquals("class Generated {}", Files.readString(target.resolve("src/main/java/example/Generated.java")));
+        String audit = Files.readString(run.resolve("audit_trace.jsonl"));
+        assertTrue(audit.contains("\"event\":\"fallback_invoked\""));
+        assertTrue(audit.contains("\"event\":\"human_approved\""));
+        assertTrue(audit.contains("\"approver_id\":\"reviewer\""));
+        assertTrue(audit.contains("\"note\":\"approved\""));
+        assertTrue(Files.readString(run.resolve("metrics.json")).contains("\"fallback_count\":1"));
+    }
+
+    @Test void fallbackExhaustionAndTerminalGatesFailClosed() throws Exception {
+        for (String failure : new String[] {"fallback", "integrity", "tests", "human"}) {
+            Path target = Files.createDirectory(temp.resolve(failure));
+            Path test = target.resolve("ExampleTest.java");
+            Files.writeString(test, "class ExampleTest {}");
+            AtomicInteger invoked = new AtomicInteger(), primary = new AtomicInteger();
+            Engine.Agent agent = (stage, upstream, feedback) -> {
+                if (failure.equals("fallback") && stage == IMPLEMENTATION) {
+                    primary.incrementAndGet();
+                    throw new IOException("provider failed");
+                }
+
+                if (failure.equals("integrity") && stage == IMPLEMENTATION) Files.writeString(test, "changed");
+                return Engine.Output.text(stage.name());
+            };
+            Engine.Agent fallback = (stage, upstream, feedback) -> {
+                invoked.incrementAndGet();
+                return Engine.Output.text("HTTP 301");
+            };
+            Engine engine = new Engine(target, temp.resolve(failure + "-run"), agent, fallback,
+                    (stage, artifact) -> new Engine.Reply(failure.equals("human") ? "n" : "y", null),
+                    () -> { if (failure.equals("tests")) throw new IOException("tests failed"); },
+                    false, "reviewer", null, new Object());
+            assertThrows(Exception.class, engine::run, failure);
+            assertEquals(failure.equals("fallback") ? 1 : 0, invoked.get(), failure);
+            if (failure.equals("fallback")) assertEquals(4, primary.get());
+            assertEquals("class ExampleTest {}", Files.readString(test));
+            assertTrue(engine.state().safeStop());
+        }
+    }
+
+    @Test void fallbackCannotOverwriteProtectedTest() throws Exception {
+        Path target = Files.createDirectory(temp.resolve("target"));
+        Path test = target.resolve("src/test/java/example/ExistingTest.java");
+        Files.createDirectories(test.getParent());
+        Files.writeString(test, "class ExistingTest {}");
+        Engine.Agent primary = (stage, upstream, feedback) -> stage == TESTING
+                ? Engine.Output.text("HTTP 301") : Engine.Output.text(stage.name());
+        Engine.Agent fallback = (stage, upstream, feedback) ->
+                new Engine.Output("safe", Map.of("src/test/java/example/ExistingTest.java", "class ExistingTest { changed }"));
+        Engine engine = new Engine(target, temp.resolve("run"), primary, fallback,
+                (stage, artifact) -> new Engine.Reply("y", null), () -> fail("test runner must not execute"),
+                false, "reviewer", null, new Object());
+        assertThrows(SecurityException.class, engine::run);
+        assertEquals(1, engine.telemetry().fallbackCount());
+        assertEquals("class ExistingTest {}", Files.readString(test));
+    }
+
+    @Test void missingApproverIsAConfigurationError() throws Exception {
+        Path target = Files.createDirectory(temp.resolve("target"));
+        assertThrows(IllegalArgumentException.class, () -> new Engine(target, temp.resolve("run"),
+                (stage, upstream, feedback) -> Engine.Output.text("safe"), null,
+                (stage, artifact) -> new Engine.Reply("y", null), () -> {}, false, " ", null, new Object()));
+    }
+
+    @Test void chainedAuditDetectsTamperingAndClassifiesLegacy() throws Exception {
+        Path run = temp.resolve("audit");
+        Telemetry telemetry = new Telemetry(run);
+        telemetry.audit("first", "test", null, Map.of());
+        telemetry.audit("second", "test", null, Map.of());
+        Path trace = run.resolve("audit_trace.jsonl");
+        assertEquals("valid", Telemetry.verify(trace).status());
+        assertThrows(java.nio.file.FileAlreadyExistsException.class, () -> new Telemetry(run));
+        String original = Files.readString(trace);
+        Files.writeString(trace, original.replace("\"first\"", "\"altered\""));
+        assertEquals("mismatch", Telemetry.verify(trace).status());
+        Files.writeString(trace, "{\"event\":\"old\"}\n");
+        assertEquals("legacy_unchained", Telemetry.verify(trace).status());
+        Files.writeString(trace, original + "{\"event\":\"old\"}\n");
+        assertEquals("malformed", Telemetry.verify(trace).status());
+        Files.writeString(trace, "{\"prev_hash\":false}\n");
+        assertEquals("malformed", Telemetry.verify(trace).status());
+        Files.writeString(trace, "{\"event\":\"bad\"}");
+        assertEquals("malformed", Telemetry.verify(trace).status());
+    }
+
+    @Test void concurrentAuditWritesRemainChained() throws Exception {
+        Path run = temp.resolve("parallel-audit");
+        Telemetry telemetry = new Telemetry(run);
+        var executor = java.util.concurrent.Executors.newFixedThreadPool(4);
+        try {
+            var tasks = new java.util.ArrayList<java.util.concurrent.Future<?>>();
+            for (int i = 0; i < 100; i++)
+                tasks.add(executor.submit(() -> {
+                    try { telemetry.audit("parallel", "test", null, Map.of()); }
+                    catch (IOException e) { throw new RuntimeException(e); }
+                }));
+            for (var task : tasks) task.get();
+        } finally { executor.shutdownNow(); }
+        assertEquals("valid", Telemetry.verify(run.resolve("audit_trace.jsonl")).status());
+        assertEquals(100, Files.readAllLines(run.resolve("audit_trace.jsonl")).size());
+    }
+
+    @Test void liveProviderReceivesScrubbedContextButReleaseDoesNot() throws Exception {
+        Path target = Files.createDirectory(temp.resolve("live-context"));
+        Files.writeString(target.resolve("Synthetic.java"), "API_KEY = \"fake-synthetic-secret\"\nclass Synthetic {}");
+        Path capture = temp.resolve("prompt.txt");
+        Path provider = temp.resolve("local-provider.sh");
+        Files.writeString(provider, "#!/bin/sh\ncat > '" + capture + "'\nprintf 'safe output\\n'\n");
+        Files.setPosixFilePermissions(provider, Set.of(
+                java.nio.file.attribute.PosixFilePermission.OWNER_READ,
+                java.nio.file.attribute.PosixFilePermission.OWNER_WRITE,
+                java.nio.file.attribute.PosixFilePermission.OWNER_EXECUTE));
+        Engine.Agent agent = OrchestratorApplication.live("greenfield", provider.toString(), target, new Object());
+        agent.generate(REQUIREMENTS, Map.of(), null);
+        String prompt = Files.readString(capture);
+        assertTrue(prompt.contains("=== TARGET FILE: Synthetic.java ==="));
+        assertTrue(prompt.contains("[REDACTED]"));
+        assertFalse(prompt.contains("fake-synthetic-secret"));
+        assertThrows(IOException.class, () -> agent.generate(DOCUMENTATION, Map.of(), null));
+        agent.generate(RELEASE_READINESS, Map.of(), null);
+        assertFalse(Files.readString(capture).contains("=== TARGET FILE:"));
+    }
+
+    @Test void targetContextIsScrubbedFilteredAndByteBounded() throws Exception {
+        Path target = Files.createDirectory(temp.resolve("context"));
+        Files.writeString(target.resolve("a.java"), "API_KEY = \"synthetic-value\"\n"
+                + "CUSTOM_API_KEY=another-synthetic-value\nPASSWORD=example\nclass A {}\n");
+        Files.writeString(target.resolve("credential-config.json"), "do not include");
+        Files.writeString(target.resolve(".env"), "do not include");
+        Files.writeString(target.resolve(".env.production.json"), "environment-secret");
+        Files.write(target.resolve("binary.py"), new byte[] {'a', 0, 'b'});
+        Files.createDirectory(target.resolve("target"));
+        Files.writeString(target.resolve("target/ignored.java"), "do not include");
+        Files.writeString(target.resolve("b.md"), "é".repeat(9000));
+        for (int i = 0; i < 10; i++) Files.writeString(target.resolve("z" + i + ".md"), "x".repeat(16000));
+        String context = TargetContext.render(target);
+        assertTrue(context.getBytes(StandardCharsets.UTF_8).length <= 64 * 1024);
+        assertTrue(context.contains("[REDACTED]"));
+        assertFalse(context.contains("synthetic-value"));
+        assertFalse(context.contains("another-synthetic-value"));
+        assertFalse(context.contains("PASSWORD=example"));
+        assertFalse(context.contains("credential-config"));
+        assertFalse(context.contains("environment-secret"));
+        assertFalse(context.contains("binary.py"));
+        assertFalse(context.contains("target/ignored.java"));
+        assertTrue(context.contains("[TRUNCATED: 16KB FILE LIMIT]"));
+        assertTrue(context.contains("[TRUNCATED_CONTEXT_BUDGET]"));
+        assertTrue(context.contains("[TRUNCATED: 64KB CONTEXT BUDGET REACHED]"));
+        assertTrue(context.indexOf("a.java") < context.indexOf("b.md"));
+    }
+
+    @Test void defaultExecutionKeepsImplementationAndDocumentationConcurrent() throws Exception {
+        Path target = Files.createDirectory(temp.resolve("parallel-target"));
+        var started = new java.util.concurrent.CountDownLatch(2);
+        Engine.Agent agent = (stage, upstream, feedback) -> {
+            if (stage == IMPLEMENTATION || stage == DOCUMENTATION) {
+                started.countDown();
+                if (!started.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                    throw new IOException("parallel stages did not overlap");
+            }
+            return Engine.Output.text(stage.name());
+        };
+        new Engine(target, temp.resolve("parallel-run"), agent,
+                (stage, artifact) -> new Engine.Reply("y", null), () -> {}, false).run();
+    }
+
+    @Test void testReportsMustBeFreshAndHaveExecutedTests() throws Exception {
+        Path target = Files.createDirectory(temp.resolve("target"));
+        Path reports = Files.createDirectories(target.resolve("target/surefire-reports"));
+        Path report = reports.resolve("TEST-example.xml");
+        Files.writeString(report, "<testsuite tests=\"1\" skipped=\"0\" failures=\"0\" errors=\"0\"/>");
+        OrchestratorApplication.verifyReports(target);
+        OrchestratorApplication.clearReports(target);
+        assertThrows(IOException.class, () -> OrchestratorApplication.verifyReports(target));
+        Files.createDirectories(reports);
+        Files.writeString(report, "<testsuite tests=\"1\" skipped=\"1\" failures=\"0\" errors=\"0\"/>");
+        assertThrows(IOException.class, () -> OrchestratorApplication.verifyReports(target));
+        Files.writeString(report, "<testsuite tests=\"0\" skipped=\"0\" failures=\"0\" errors=\"0\"/>");
+        assertThrows(IOException.class, () -> OrchestratorApplication.verifyReports(target));
+        Files.writeString(report, "<testsuite tests=\"1\" skipped=\"0\" failures=\"1\" errors=\"0\"/>");
+        assertThrows(IOException.class, () -> OrchestratorApplication.verifyReports(target));
+    }
+
+    @Test void documentationOwnsOnlyOpenapiFile() throws Exception {
+        Path target = Files.createDirectory(temp.resolve("target"));
+        Engine.Agent agent = (stage, upstream, feedback) -> switch (stage) {
+            case IMPLEMENTATION -> new Engine.Output("implementation", Map.of("openapi.yaml", "wrong"));
+            case DOCUMENTATION -> new Engine.Output("docs", Map.of("openapi.yaml", "openapi: 3.0.0"));
+            default -> Engine.Output.text(stage.name());
+        };
+        Engine engine = new Engine(target, temp.resolve("run"), agent,
+                (stage, artifact) -> new Engine.Reply("y", null), () -> {}, false);
+        assertThrows(IllegalStateException.class, engine::run);
+        assertFalse(Files.exists(target.resolve("openapi.yaml")));
     }
 }

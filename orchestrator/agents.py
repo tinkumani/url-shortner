@@ -90,7 +90,10 @@ class LiveAgent:
         upstream: dict[str, str],
         error_feedback: str | None,
     ) -> str:
-        context = json.dumps(upstream, sort_keys=True)
+        context = json.dumps(
+            {key: value for key, value in upstream.items() if key != "__target_context__"},
+            sort_keys=True,
+        )
         instructions = (
             "Return only a JSON object with a string-to-string 'files' map for "
             "implementation."
@@ -98,9 +101,11 @@ class LiveAgent:
             else "Return the requested stage artifact as plain Markdown."
         )
         feedback = f"\nPrior attempt feedback to address:\n{error_feedback}" if error_feedback else ""
+        target = upstream.get("__target_context__")
         return (
             f"Workflow stage: {node}\nRequirement:\n{requirement_text}\n"
-            f"Approved upstream artifacts (JSON):\n{context}\n{instructions}{feedback}"
+            f"Approved upstream artifacts (JSON):\n{context}\n"
+            f"{target if target is not None else ''}\n{instructions}{feedback}"
         )
 
     def generate(

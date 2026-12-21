@@ -3,7 +3,7 @@
 The approved audit-hardening changes are described in
 [`IMPACT_ANALYSIS.md`](./IMPACT_ANALYSIS.md).
 
-## Proposed Java 17+ Maven workspace
+## Java 17+ Maven workspace
 
 **Status: wrapper revision approved by the operator.** The existing Python
 orchestrator and `target_service/` described below remain in place; the new
@@ -16,8 +16,8 @@ pom.xml                         Maven parent; Java 17; aggregates both modules
   orchestrator/                 Java control plane alongside existing Python
     src/main/resources/         offline replay generation templates
   target-service/               Spring Boot 3.3, Spring Data JPA, H2
-    pom.xml                     pre-staged module descriptor only
-    src/                        absent until an approved orchestrator run
+    pom.xml                     service module descriptor
+    src/                        generated service and tests after approval
 ```
 
 The root parent builds `orchestrator` and `target-service`. A checked-in Maven
@@ -61,9 +61,13 @@ failure, not successful validation. Preserve and independently verify any
 pre-existing tests; do not remove or weaken them to make a run pass.
 
 Each stage has one initial attempt and at most three retries. Retryable
-generation/output-validation failures include prior error feedback. Policy
-violations in generated output may be corrected on a bounded retry; unsafe
-filesystem operations, human refusal and failed recovery stop the run safely.
+generation/output-validation failures include prior error feedback. Optional,
+explicitly configured fallback gets one attempt after primary exhaustion or
+generated-output policy rejection and passes the same exit gates. Test
+integrity failures, failed mandatory tests, unsafe filesystem operations,
+human refusal and failed recovery stop the run safely. With Java fallback
+enabled, target-affecting attempts serialize to isolate their rollback
+snapshots; default execution retains concurrent generation.
 Record failure, retry and recovery times for MTTR. Before mutating the target,
 create a staged snapshot in a sibling directory and atomically publish the
 completed snapshot on the same filesystem. Rollback stages a restored copy and
@@ -86,9 +90,22 @@ approved target, including symlink escapes. These checks are a defense in
 depth, not a complete secret scanner or sandbox. Generated files must stay
 within the task scope approved here. The orchestrator appends JSON events to
 `audit_trace.jsonl` with timestamps, run/correlation IDs, stage, actor,
-decision, status, attempt and hashes as applicable. `metrics.json` tracks
-first-pass yield, retries, rollbacks, MTTR and separate AI/human elapsed
-times. Logs and audit output must not include credentials.
+decision, status, attempt and hashes as applicable. New streams have a
+`prev_hash` of 64 zeroes on the first event and the SHA-256 of the previous
+exact UTF-8 JSONL line including its newline thereafter. New runs require a
+fresh stream; existing historical streams are not rewritten. Verification
+classifies old unchained streams as `legacy_unchained`. Approval events include
+the operator-supplied `approver_id` and optional note. The unkeyed chain does
+not authenticate identity or prevent replacement or truncation without an
+external trusted checkpoint. `metrics.json` tracks first-pass yield, retries,
+fallbacks, rollbacks, MTTR and separate AI/human elapsed times. Do not put
+secrets in approval notes.
+
+Live stages other than release readiness receive a sorted target text context
+bounded to 16 KiB per file and 64 KiB overall, with truncation markers. Common
+secret files and recognizable assignments are filtered or redacted, but this
+is best effort and is not a confidentiality guarantee. The provider executable
+must be trusted and authorized to receive the selected context.
 
 ### Spring Boot service design
 
@@ -117,6 +134,12 @@ work where possible. Stats are eventually consistent; in-memory queued events
 may be lost on overflow, flush failure or process termination. Integration
 tests exercise H2 persistence, endpoint behavior, safety checks, batch
 partial failures and asynchronous flush behavior.
+
+The Java service also applies process-local token buckets to creation and
+stats: enterprise keys have capacity 150 and refill 15/second, while standard
+keys and anonymous IPs have capacity 30 and refill 3/second. Overflow returns
+429 and exhausted bucket capacity returns 503; redirects and health are not
+throttled. The documentation stage owns the scenario-specific `openapi.yaml`.
 
 ### Proposed file-level task decomposition
 
@@ -151,10 +174,8 @@ human gate decisions; confirm the testing exit gate runs the target Maven
 tests; and exercise retries, rollback and upstream drift. Report any missing
 Maven, dependency, live-provider or network prerequisites explicitly.
 
-For this scaffolding phase, run `./mvnw -f orchestrator/pom.xml test`.
-Initially leave `target-service/src/` absent; generated service and integration
-test files are created only by a later orchestrator run after its interactive
-architecture approval.
+Run `./mvnw -f orchestrator/pom.xml test` for the control-plane suite and
+`./mvnw test` for the full reactor.
 
 ## Existing Python workspace
 
@@ -192,17 +213,21 @@ require succeeded dependencies and no safe-stop; exit checks require nonempty
 policy-valid output and, for implementation, a JSON `files` map. Implementation
 and documentation may run concurrently; testing follows implementation, and
 release waits for all three. Only implementation applies files. The testing
-gate runs target `unittest` discovery and fails on errors, timeout or zero tests.
+gate runs target `unittest` discovery and fails on errors, timeout, zero tests,
+or an all-skipped suite.
 Existing test files are protected by SHA-256 baseline comparisons; new tests
 must be separate files. Replay and live outputs use the same policy gates.
 
 An `[AMBIGUOUS]` requirements artifact or `--requirements-ambiguous` opens a
 requirements HITL gate. Architecture and release readiness always require
 human `y`, `n`, or `edit`. Implementation follows architecture approval,
-before release approval. Human rejection or a policy violation safe-stops
-immediately; other failures have one initial attempt and at most three retries
-with prior error feedback. Terminal failures restore the pre-run directory
-snapshot; rollback failure is surfaced.
+before release approval. Human rejection safe-stops immediately; retryable failures have one initial
+attempt and at most three retries with prior error feedback. A policy rejection
+is terminal unless fallback is explicitly enabled. When enabled, one fallback
+attempt follows primary exhaustion or a generated-output policy rejection;
+integrity and mandatory-test failures remain terminal.
+Terminal failures restore the pre-run directory snapshot; rollback failure is
+surfaced.
 
 Artifacts are SHA-256 hashed. During a HITL pause the engine compares existing
 artifact hashes before and after the interaction, records drift, and
@@ -214,13 +239,13 @@ guaranteed. The engine is not an autonomous semantic planner.
 
 ## Telemetry
 
-`audit_trace.jsonl` is append-only within a run directory. Each JSON record
+`audit_trace.jsonl` is append-only within a fresh run directory. Each JSON record
 has `timestamp`, `correlation_id`, `run_id`, `event`, and `actor`; relevant
 events add `node`, `attempt`, transition statuses, hashes, approval or
 failure fields. Events include node transitions, barrier, HITL approvals,
 hash drift, invalidation, retry, safe-stop and rollback. `metrics.json` is
 rewritten with `run_id`, `correlation_id`, `first_pass_yield`, `nodes_started`,
-`first_pass_successes`, `retry_count`, `rollback_count`, `mttr_seconds`,
+`first_pass_successes`, `retry_count`, `fallback_count`, `rollback_count`, `mttr_seconds`,
 `ai_latency_seconds`, and `human_latency_seconds`. MTTR is null when no
 recovery is recorded. Metrics are process-local aggregates; re-executed nodes
 are counted again. Logs are JSON on stderr.

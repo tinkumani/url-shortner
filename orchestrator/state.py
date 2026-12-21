@@ -56,6 +56,10 @@ class RunState:
     def __post_init__(self) -> None:
         self.run_dir = self.run_dir.resolve()
         self.target = self.target.absolute()
+        if self.run_dir.is_relative_to(self.target.resolve()):
+            raise ValueError("run directory must be outside target")
+        if (self.run_dir / "audit_trace.jsonl").exists():
+            raise FileExistsError("audit log exists; choose a fresh run directory")
         self.nodes = {name: NodeState(name) for name in NODE_ORDER}
         self.telemetry = Telemetry(self.run_dir, self.run_id, self.correlation_id)
 

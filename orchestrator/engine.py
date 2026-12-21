@@ -4,13 +4,16 @@ from __future__ import annotations
 
 import subprocess
 import sys
+import os
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
-from .agents import Agent
+from .agents import Agent, LiveAgent
+from .context import target_context
 from .guardrails import (
     PolicyViolation,
     TargetSnapshot,
@@ -61,6 +64,14 @@ class ConsoleHITL:
             print("Enter y, n, or edit.")
 
 
+class _IntegrityViolation(PolicyViolation):
+    """Protected tests or the target filesystem are no longer trustworthy."""
+
+
+class _MandatoryTestFailure(PolicyViolation):
+    """The target test gate failed and cannot be bypassed by fallback."""
+
+
 @dataclass(frozen=True)
 class NodeSpec:
     name: str
@@ -99,17 +110,25 @@ class Orchestrator:
         hitl: HITLProvider | None = None,
         *,
         requirements_ambiguous: bool = False,
+        fallback_agent: Agent | None = None,
+        approver_id: str | None = None,
+        approval_note: str | None = None,
     ) -> None:
         self.state = state
         self.agent = agent
         self.hitl = hitl or ConsoleHITL()
         self.requirements_ambiguous = requirements_ambiguous
+        self.fallback_agent = fallback_agent
+        self.approver_id = approver_id or os.environ.get("USER", "")
+        self.approval_note = approval_note
+        self._target_lock = threading.RLock()
         self.specs = {
             name: NodeSpec(name, dependencies)
             for name, dependencies in NODE_DEPENDENCIES.items()
         }
         self._approved_hashes: dict[str, str] = {}
         self._test_baseline: dict[Path, str] = {}
+        self._expected_tests: dict[Path, str] = {}
 
     def run(self) -> None:
         snapshot: TargetSnapshot | None = None
@@ -120,6 +139,7 @@ class Orchestrator:
                 self.state.target, self.state.correlation_id
             )
             self._test_baseline = capture_test_baseline(self.state.target)
+            self._expected_tests = dict(self._test_baseline)
             self.state.telemetry.audit(
                 "run_started",
                 actor="orchestrator",
@@ -127,7 +147,7 @@ class Orchestrator:
                 target=str(self.state.target),
             )
             self._schedule()
-            verify_test_baseline(self.state.target, self._test_baseline)
+            self._verify_integrity()
             completed = True
             self.state.telemetry.audit("run_succeeded", actor="orchestrator")
         except Exception as exc:
@@ -263,6 +283,7 @@ class Orchestrator:
         self.state.telemetry.node_started()
         feedback: str | None = None
 
+        primary_error: Exception | None = None
         for attempt in range(1, self.max_retries + 2):
             node_state.attempts += 1
             self.state.telemetry.audit(
@@ -274,58 +295,30 @@ class Orchestrator:
             )
             started = time.monotonic()
             try:
-                verify_test_baseline(self.state.target, self._test_baseline)
-                upstream = self._upstream_artifacts(node)
-                agent_started = time.monotonic()
-                try:
-                    output = self.agent.generate(
-                        node,
-                        requirement_text=self.state.requirement_text,
-                        upstream=upstream,
-                        error_feedback=feedback,
-                    )
-                finally:
-                    self.state.telemetry.add_ai_latency(
-                        time.monotonic() - agent_started
-                    )
-                spec.exit_gate(output)
-                if node == "implementation":
-                    apply_implementation_output(self.state.target, output)
-                if node == "testing":
-                    try:
-                        self._run_target_tests()
-                    finally:
-                        verify_test_baseline(self.state.target, self._test_baseline)
-                verify_test_baseline(self.state.target, self._test_baseline)
-                digest = self.state.write_artifact(node, output, actor="ai")
-                node_state.output_hash = digest
-                node_state.status = NodeStatus.SUCCEEDED
-                node_state.first_pass = attempt == 1
-                self.state.telemetry.node_succeeded(attempt)
-                self.state.telemetry.audit(
-                    "node_transition",
-                    actor="orchestrator",
-                    node=node,
-                    from_status=NodeStatus.RUNNING.value,
-                    to_status=NodeStatus.SUCCEEDED.value,
-                    attempt=attempt,
-                    output_hash=digest,
-                )
-                if node_state.first_failure_at is not None:
-                    self.state.telemetry.recovery(
-                        time.monotonic() - node_state.first_failure_at
-                    )
-                    node_state.first_failure_at = None
+                digest = self._attempt_node(node, spec, self.agent, feedback)
+                self._complete_node(node, attempt, digest)
                 return
-            except PolicyViolation:
+            except _IntegrityViolation:
+                self._mark_failed(node, "test integrity rejected execution")
+                raise
+            except _MandatoryTestFailure:
+                self._mark_failed(node, "mandatory target tests failed")
+                raise
+            except PolicyViolation as exc:
                 if node_state.first_failure_at is None:
                     node_state.first_failure_at = time.monotonic()
-                self._mark_failed(node, "exit policy rejected output")
-                raise
+                primary_error = exc
+                feedback = f"{type(exc).__name__}: {exc}"
+                self.state.telemetry.audit(
+                    "attempt_failed", actor="ai", node=node, attempt=attempt,
+                    error_type=type(exc).__name__,
+                )
+                break
             except Exception as exc:
                 if node_state.first_failure_at is None:
                     node_state.first_failure_at = started
                 feedback = f"{type(exc).__name__}: {exc}"
+                primary_error = exc
                 self.state.telemetry.audit(
                     "attempt_failed",
                     actor="ai",
@@ -334,18 +327,7 @@ class Orchestrator:
                     error_type=type(exc).__name__,
                 )
                 if attempt > self.max_retries:
-                    node_state.status = NodeStatus.FAILED
-                    self.state.telemetry.audit(
-                        "node_transition",
-                        actor="orchestrator",
-                        node=node,
-                        from_status=NodeStatus.RUNNING.value,
-                        to_status=NodeStatus.FAILED.value,
-                        attempt=attempt,
-                    )
-                    raise RuntimeError(
-                        f"{node} failed after {self.max_retries} retries"
-                    ) from exc
+                    break
                 self.state.telemetry.retry()
                 self.state.telemetry.audit(
                     "retry_scheduled",
@@ -355,14 +337,114 @@ class Orchestrator:
                     feedback_injected=True,
                 )
 
+        if self.fallback_agent is not None:
+            self._verify_integrity()
+            self.state.telemetry.fallback()
+            self.state.telemetry.audit("fallback_invoked", actor="orchestrator", node=node)
+            node_state.attempts += 1
+            try:
+                digest = self._attempt_node(node, spec, self.fallback_agent, feedback)
+                self._complete_node(node, node_state.attempts, digest)
+                return
+            except Exception:
+                self._mark_failed(node, "fallback failed")
+                raise
+        self._mark_failed(node, "exit policy rejected output" if isinstance(primary_error, PolicyViolation)
+                          else "retry ceiling exhausted")
+        if isinstance(primary_error, PolicyViolation):
+            raise primary_error
+        raise RuntimeError(f"{node} failed after {self.max_retries} retries") from primary_error
+
+    def _verify_integrity(self) -> None:
+        try:
+            with self._target_lock:
+                verify_test_baseline(self.state.target, self._test_baseline)
+                if capture_test_baseline(self.state.target) != self._expected_tests:
+                    raise PolicyViolation("test files changed, were deleted, or were added unexpectedly")
+        except PolicyViolation as exc:
+            raise _IntegrityViolation(str(exc)) from exc
+
+    def _attempt_node(self, node: str, spec: NodeSpec, agent: Agent, feedback: str | None) -> str:
+        checkpoint: TargetSnapshot | None = None
+        safe_to_cleanup = False
+        expected_before: dict[Path, str] = {}
+        try:
+            self._verify_integrity()
+            if self.fallback_agent is not None and node in {"implementation", "testing"}:
+                with self._target_lock:
+                    expected_before = dict(self._expected_tests)
+                    checkpoint = TargetSnapshot.create(self.state.target, self.state.correlation_id)
+            upstream = self._upstream_artifacts(node)
+            if isinstance(agent, LiveAgent) and node != "release_readiness":
+                with self._target_lock:
+                    upstream["__target_context__"] = target_context(self.state.target)
+            started = time.monotonic()
+            try:
+                output = agent.generate(
+                    node, requirement_text=self.state.requirement_text,
+                    upstream=upstream, error_feedback=feedback,
+                )
+            finally:
+                self.state.telemetry.add_ai_latency(time.monotonic() - started)
+            self._verify_integrity()
+            spec.exit_gate(output)
+            if node == "implementation":
+                with self._target_lock:
+                    apply_implementation_output(self.state.target, output)
+                    self._expected_tests = capture_test_baseline(self.state.target)
+            if node == "testing":
+                try:
+                    self._run_target_tests()
+                finally:
+                    self._verify_integrity()
+            self._verify_integrity()
+            digest = self.state.write_artifact(node, output, actor="ai")
+            safe_to_cleanup = True
+            return digest
+        except _IntegrityViolation:
+            safe_to_cleanup = True
+            raise
+        except Exception:
+            try:
+                self._verify_integrity()
+            except _IntegrityViolation:
+                safe_to_cleanup = True
+                raise
+            if checkpoint is not None:
+                with self._target_lock:
+                    checkpoint.rollback()
+                    self._expected_tests = expected_before
+            safe_to_cleanup = True
+            raise
+        finally:
+            if checkpoint is not None and safe_to_cleanup:
+                checkpoint.cleanup()
+
+    def _complete_node(self, node: str, attempt: int, digest: str) -> None:
+        node_state = self.state.nodes[node]
+        node_state.output_hash = digest
+        node_state.status = NodeStatus.SUCCEEDED
+        node_state.first_pass = attempt == 1
+        self.state.telemetry.node_succeeded(attempt)
+        self.state.telemetry.audit(
+            "node_transition", actor="orchestrator", node=node,
+            from_status=NodeStatus.RUNNING.value, to_status=NodeStatus.SUCCEEDED.value,
+            attempt=attempt, output_hash=digest,
+        )
+        if node_state.first_failure_at is not None:
+            self.state.telemetry.recovery(time.monotonic() - node_state.first_failure_at)
+            node_state.first_failure_at = None
+
     def _run_target_tests(self) -> None:
         if not (self.state.target / "tests").is_dir():
-            raise PolicyViolation("Quality Gate Violation: Zero tests discovered in target directory")
+            raise _MandatoryTestFailure("Quality Gate Violation: Zero tests discovered in target directory")
         runner = (
             "import sys, unittest; "
             "suite = unittest.defaultTestLoader.discover('tests'); "
             "result = unittest.TextTestRunner(verbosity=2).run(suite); "
-            "sys.exit(5 if result.testsRun == 0 else (0 if result.wasSuccessful() else 1))"
+            "sys.exit(5 if result.testsRun == 0 else "
+            "(6 if len(result.skipped) >= result.testsRun else "
+            "(0 if result.wasSuccessful() else 1)))"
         )
         try:
             result = subprocess.run(
@@ -374,14 +456,16 @@ class Orchestrator:
                 check=False,
             )
         except subprocess.TimeoutExpired as exc:
-            raise PolicyViolation("Quality Gate Violation: Target tests timed out") from exc
+            raise _MandatoryTestFailure("Quality Gate Violation: Target tests timed out") from exc
         except OSError as exc:
-            raise PolicyViolation("Quality Gate Violation: Unable to execute target tests") from exc
+            raise _MandatoryTestFailure("Quality Gate Violation: Unable to execute target tests") from exc
         if result.returncode == 5:
-            raise PolicyViolation("Quality Gate Violation: Zero tests discovered in target directory")
+            raise _MandatoryTestFailure("Quality Gate Violation: Zero tests discovered in target directory")
+        if result.returncode == 6:
+            raise _MandatoryTestFailure("Quality Gate Violation: Zero tests executed; all tests were skipped")
         if result.returncode != 0:
             detail = (result.stderr or result.stdout).strip()
-            raise PolicyViolation(f"Quality Gate Violation: Target tests failed:\n{detail}")
+            raise _MandatoryTestFailure(f"Quality Gate Violation: Target tests failed:\n{detail}")
 
     def _upstream_artifacts(self, node: str) -> dict[str, str]:
         upstream: dict[str, str] = {}
@@ -436,6 +520,15 @@ class Orchestrator:
                 raise
             if node == "implementation":
                 apply_implementation_output(self.state.target, final_text)
+            if not self.approver_id.strip():
+                self._mark_failed(node, "approver identity is missing")
+                raise PolicyViolation("approver identity is required")
+            fields = {"approver_id": self.approver_id}
+            if self.approval_note is not None:
+                fields["note"] = self.approval_note
+            self.state.telemetry.audit(
+                "human_approved", actor="human", node=node, **fields
+            )
 
         after = self.state.existing_artifact_hashes()
         changed = {

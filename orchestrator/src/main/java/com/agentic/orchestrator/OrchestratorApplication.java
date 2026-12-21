@@ -23,7 +23,18 @@ public final class OrchestratorApplication {
         Path target = Path.of(options.getOrDefault("--target", root.resolve("target-service").toString())).toAbsolutePath();
         Path run = Path.of(options.getOrDefault("--run-dir", root.resolve("orchestrator/run-java").toString()));
         if (!Files.isDirectory(target)) throw new IOException("target directory must exist");
-        Engine.Agent agent = "replay".equals(mode) ? replay(scenario) : live(scenario);
+        String approver = options.getOrDefault("--approver", System.getenv("USER"));
+        if (approver == null || approver.isBlank()) throw new IllegalArgumentException("approver identity is required");
+        boolean allowFallback = options.containsKey("--allow-fallback");
+        String fallbackCommand = options.get("--fallback-command");
+        if (allowFallback && !usableExecutable(fallbackCommand))
+            throw new IllegalArgumentException("--allow-fallback requires a usable --fallback-command");
+        if (!allowFallback && fallbackCommand != null)
+            throw new IllegalArgumentException("--fallback-command requires --allow-fallback");
+        Object targetLock = new Object();
+        Engine.Agent agent = "replay".equals(mode) ? replay(scenario)
+                : live(scenario, System.getenv("AGENTIC_LIVE_COMMAND"), target, targetLock);
+        Engine.Agent fallback = allowFallback ? live(scenario, fallbackCommand, target, targetLock) : null;
         Scanner scanner = new Scanner(System.in, StandardCharsets.UTF_8);
         Engine.Human human = (stage, artifact) -> {
             System.out.printf("Review %s: %s%nApprove? [y/n/edit] ", stage, artifact);
@@ -40,6 +51,7 @@ public final class OrchestratorApplication {
             throw new IOException("approval edit input closed");
         };
         Engine.TestRunner tests = () -> {
+            clearReports(target);
             Path wrapper = root.resolve("mvnw");
             Process process = new ProcessBuilder(wrapper.toString(), "-B", "-f",
                     target.resolve("pom.xml").toString(), "-DfailIfNoTests=true", "test")
@@ -50,17 +62,23 @@ public final class OrchestratorApplication {
             }
             int exit = process.exitValue();
             if (exit != 0) throw new IOException("target Maven tests failed: " + exit);
+            verifyReports(target);
         };
-        new Engine(target, run, agent, human, tests, "ambiguous".equals(scenario)).run();
+        new Engine(target, run, agent, fallback, human, tests, "ambiguous".equals(scenario),
+                approver, options.get("--approval-note"), targetLock).run();
         System.out.println("Run complete: " + run);
     }
 
     private static Map<String, String> parse(String[] args) {
         Map<String, String> options = new LinkedHashMap<>();
-        for (int i = 0; i < args.length; i += 2) {
-            if (i + 1 >= args.length || !java.util.Set.of("--scenario", "--mode", "--target", "--run-dir").contains(args[i]))
-                throw new IllegalArgumentException("usage: --scenario greenfield|brownfield|ambiguous --mode replay|live [--target PATH] [--run-dir PATH]");
-            options.put(args[i], args[i + 1]);
+        for (int i = 0; i < args.length; i++) {
+            String option = args[i];
+            if (options.containsKey(option)) throw new IllegalArgumentException("duplicate option: " + option);
+            if (option.equals("--allow-fallback")) { options.put(option, "true"); continue; }
+            if (i + 1 >= args.length || !java.util.Set.of("--scenario", "--mode", "--target", "--run-dir",
+                    "--fallback-command", "--approver", "--approval-note").contains(option))
+                throw new IllegalArgumentException("invalid command-line option: " + option);
+            options.put(option, args[++i]);
         }
         return options;
     }
@@ -73,7 +91,8 @@ public final class OrchestratorApplication {
             case ARCHITECTURE -> Engine.Output.text("Spring Boot 3.3, JPA, H2, public destination validation, 302 redirects and bounded asynchronous analytics.");
             case IMPLEMENTATION -> new Engine.Output("Generate URL shortener application.", templates(false, scenario));
             case TESTING -> new Engine.Output("Generate integration tests and run the Maven test gate.", templates(true, scenario));
-            case DOCUMENTATION -> Engine.Output.text("Describe service endpoints and operational safeguards.");
+            case DOCUMENTATION -> new Engine.Output("Describe service endpoints and operational safeguards.",
+                    Map.of("openapi.yaml", resource(scenario + "/openapi.yaml.txt")));
             case RELEASE_READINESS -> Engine.Output.text("Review generated changes and Maven test results before release.");
         };
     }
@@ -82,7 +101,8 @@ public final class OrchestratorApplication {
         Map<String, String> files = new LinkedHashMap<>();
         String main = "src/main/java/com/agentic/shortener/";
         if (!test) {
-            for (String name : new String[] {"UrlShortenerApplication", "UrlMapping", "UrlMappingRepository"}) {
+            for (String name : new String[] {"UrlShortenerApplication", "UrlMapping", "UrlMappingRepository",
+                    "TokenBucket", "RateLimitFilter"}) {
                 files.put(main + name + ".java", resource(name + ".java.txt"));
             }
             for (String name : new String[] {"UrlShortenerService", "UrlShortenerController"}) {
@@ -90,6 +110,7 @@ public final class OrchestratorApplication {
             }
             files.put("src/main/resources/application.properties", resource("application.properties.txt"));
         } else {
+            files.put("src/test/java/com/agentic/shortener/RateLimitTest.java", resource("RateLimitTest.java.txt"));
             files.put("src/test/java/com/agentic/shortener/UrlShortenerIntegrationTest.java",
                     resource("UrlShortenerIntegrationTest.java.txt"));
             if ("brownfield".equals(scenario) || "ambiguous".equals(scenario)) {
@@ -111,11 +132,20 @@ public final class OrchestratorApplication {
         }
     }
 
-    private static Engine.Agent live(String scenario) {
-        String executable = System.getenv("AGENTIC_LIVE_COMMAND");
-        if (executable == null || executable.isBlank())
+    static Engine.Agent live(String scenario, String executable, Path target, Object targetLock) {
+        if (!usableExecutable(executable))
             throw new IllegalStateException("AGENTIC_LIVE_COMMAND is required for live mode");
         return (stage, upstream, feedback) -> {
+            String context = "";
+            if (stage != Model.Stage.RELEASE_READINESS) {
+                synchronized (targetLock) { context = TargetContext.render(target); }
+            }
+            String prompt = "Scenario: " + scenario + "\nStage: " + stage + "\nUpstream: " + upstream
+                    + "\nFeedback: " + feedback
+                    + "\n" + context
+                    + "\nFor IMPLEMENTATION, TESTING and DOCUMENTATION emit file blocks: @@file relative/path"
+                    + " on its own line, then full contents, then @@end on its own line."
+                    + " DOCUMENTATION may write only openapi.yaml. For other stages emit plain text.\n";
             Process process = new ProcessBuilder(executable, stage.name()).redirectError(ProcessBuilder.Redirect.INHERIT).start();
             var outputFuture = java.util.concurrent.CompletableFuture.supplyAsync(() -> {
                 try {
@@ -126,25 +156,89 @@ public final class OrchestratorApplication {
                     throw new java.util.concurrent.CompletionException(e);
                 }
             });
-            try (var input = process.outputWriter(StandardCharsets.UTF_8)) {
-                input.write("Scenario: " + scenario + "\nStage: " + stage + "\nUpstream: " + upstream
-                        + "\nFeedback: " + feedback
-                        + "\nFor IMPLEMENTATION and TESTING emit file blocks: @@file relative/path"
-                        + " on its own line, then full contents, then @@end on its own line."
-                        + " For other stages emit plain text.\n");
-            }
+            var inputFuture = java.util.concurrent.CompletableFuture.runAsync(() -> {
+                try (var input = process.outputWriter(StandardCharsets.UTF_8)) { input.write(prompt); }
+                catch (IOException e) { throw new java.util.concurrent.CompletionException(e); }
+            });
             if (!process.waitFor(120, TimeUnit.SECONDS)) {
                 process.destroyForcibly();
+                process.waitFor();
                 throw new IOException("live provider timed out");
             }
             if (process.exitValue() != 0) throw new IOException("live provider failed");
+            inputFuture.join();
             String output = outputFuture.join();
-            if (stage == Model.Stage.IMPLEMENTATION || stage == Model.Stage.TESTING) {
+            if (stage == Model.Stage.IMPLEMENTATION || stage == Model.Stage.TESTING
+                    || stage == Model.Stage.DOCUMENTATION) {
                 Map<String, String> files = parseLiveFiles(output);
+                if (stage == Model.Stage.DOCUMENTATION
+                        && (files.size() != 1 || !files.containsKey("openapi.yaml")))
+                    throw new Guardrails.PolicyException("documentation must generate only openapi.yaml");
                 return new Engine.Output("Live provider output for " + stage, files);
             }
             return Engine.Output.text(output);
         };
+    }
+
+    private static boolean usableExecutable(String command) {
+        if (command == null || command.isBlank()) return false;
+        Path path = Path.of(command);
+        if (path.isAbsolute() || command.contains("/") || command.contains("\\"))
+            return Files.isRegularFile(path) && Files.isExecutable(path);
+        String search = System.getenv("PATH");
+        if (search == null) return false;
+        for (String entry : search.split(java.io.File.pathSeparator)) {
+            Path candidate = Path.of(entry.isEmpty() ? "." : entry).resolve(command);
+            if (Files.isRegularFile(candidate) && Files.isExecutable(candidate)) return true;
+        }
+        return false;
+    }
+
+    private static java.util.List<Path> reportDirectories(Path target) throws IOException {
+        try (var stream = Files.walk(target)) {
+            return stream.filter(path -> path.getFileName() != null
+                    && path.getFileName().toString().equals("surefire-reports")
+                    && path.getParent() != null && path.getParent().getFileName().toString().equals("target"))
+                    .toList();
+        }
+    }
+
+    static void clearReports(Path target) throws IOException {
+        for (Path path : reportDirectories(target)) {
+            if (Files.isSymbolicLink(path)) throw new IOException("symlink in test reports");
+            Guardrails.deleteTree(path);
+        }
+    }
+
+    static void verifyReports(Path target) throws Exception {
+        long executed = 0;
+        var factory = javax.xml.parsers.DocumentBuilderFactory.newInstance();
+        factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
+        factory.setFeature("http://xml.org/sax/features/external-general-entities", false);
+        factory.setFeature("http://xml.org/sax/features/external-parameter-entities", false);
+        factory.setXIncludeAware(false);
+        factory.setExpandEntityReferences(false);
+        for (Path directory : reportDirectories(target)) {
+            if (Files.isSymbolicLink(directory) || !Files.isDirectory(directory))
+                throw new IOException("unsafe test report directory");
+            try (var reports = Files.list(directory)) {
+                for (Path report : reports.filter(p -> p.getFileName().toString().startsWith("TEST-")
+                        && p.getFileName().toString().endsWith(".xml")).toList()) {
+                    if (Files.isSymbolicLink(report) || !Files.isRegularFile(report))
+                        throw new IOException("unsafe test report");
+                    var root = factory.newDocumentBuilder().parse(report.toFile()).getDocumentElement();
+                    if (!root.getTagName().equals("testsuite")) throw new IOException("invalid test report");
+                    int tests = Integer.parseInt(root.getAttribute("tests"));
+                    int skipped = Integer.parseInt(root.getAttribute("skipped"));
+                    int failures = Integer.parseInt(root.getAttribute("failures"));
+                    int errors = Integer.parseInt(root.getAttribute("errors"));
+                    if (tests < 0 || skipped < 0 || skipped > tests || failures < 0 || errors < 0
+                            || failures > 0 || errors > 0) throw new IOException("failed or invalid test report");
+                    executed += tests - skipped;
+                }
+            }
+        }
+        if (executed == 0) throw new IOException("no target tests executed");
     }
 
     private static Map<String, String> parseLiveFiles(String output) throws IOException {
