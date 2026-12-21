@@ -1,2 +1,4 @@
 Generate integration tests and run the Maven test gate.
-src/test/java/com/agentic/shortener/UrlShortenerIntegrationTest.java sha256=96ae5d593831b7f95b0699e2b455bb1b81fbef1d4eb1cc8d7205258856151d55
+src/test/java/com/agentic/shortener/BrownfieldBatchTest.java sha256=ad5650964e619ae9507d7e4b44ef4aa0f68d0baee68b62507855fd5b6c98d160
+src/test/java/com/agentic/shortener/EnterpriseHardeningTest.java sha256=b56533c741d6784d4f013c5ce21ddc84742e8829ff5db2d0818bd5ae203b9db8
+src/test/java/com/agentic/shortener/UrlShortenerIntegrationTest.java sha256=e18c9976f0386d4a7ff4dcaf70aefb987a4d95cf0392ce440f94c3bb2446c8a4

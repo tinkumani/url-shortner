@@ -1,0 +1,171 @@
+package com.agentic.shortener;
+
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
+
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.http.MediaType;
+import org.springframework.test.web.servlet.MockMvc;
+import static org.junit.jupiter.api.Assertions.*;
+
+@SpringBootTest(properties = {
+        "shortener.blocked-domains=example.invalid",
+        "shortener.standard-api-key=test-standard",
+        "shortener.enterprise-api-key=test-enterprise",
+        "shortener.require-api-key=true",
+        "shortener.max-ttl-seconds=2592000"
+})
+@AutoConfigureMockMvc
+class EnterpriseHardeningTest {
+    @Autowired MockMvc mvc;
+    @Autowired com.fasterxml.jackson.databind.ObjectMapper json;
+    @Autowired UrlMappingRepository repository;
+
+    @Test void authAndRequestIdPolicy() throws Exception {
+        mvc.perform(post("/shorten").header("X-Request-ID", "req-123")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"url\":\"https://8.8.8.8/\"}"))
+                .andExpect(status().isUnauthorized())
+                .andExpect(header().string("X-Request-ID", "req-123"));
+        mvc.perform(post("/shorten/batch").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"items\":[{\"url\":\"https://8.8.8.8/\"}]}"))
+                .andExpect(status().isUnauthorized());
+        mvc.perform(get("/stats/not-found")).andExpect(status().isUnauthorized());
+        mvc.perform(post("/shorten").header("X-API-Key", "")
+                        .contentType(MediaType.APPLICATION_JSON).content("{\"url\":\"https://8.8.8.8/\"}"))
+                .andExpect(status().isUnauthorized());
+        mvc.perform(post("/shorten").header("X-API-Key", "test-standard")
+                        .header("X-Request-ID", "req-124")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"url\":\"https://8.8.8.8/\",\"ttlSeconds\":2592001}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("ttl_exceeded"))
+                .andExpect(header().string("X-Request-ID", "req-124"));
+        mvc.perform(post("/shorten/batch").header("X-API-Key", "")
+                        .header("X-Request-ID", "req-125")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"items\":[{\"url\":\"https://8.8.8.8/\"}]}"))
+                .andExpect(status().isUnauthorized())
+                .andExpect(header().string("X-Request-ID", "req-125"));
+        mvc.perform(post("/shorten/batch").header("X-API-Key", "invalid-key")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"items\":[{\"url\":\"https://8.8.8.8/\"}]}"))
+                .andExpect(status().isUnauthorized());
+        mvc.perform(get("/stats/not-found").header("X-API-Key", ""))
+                .andExpect(status().isUnauthorized());
+        mvc.perform(get("/stats/not-found").header("X-API-Key", "invalid-key"))
+                .andExpect(status().isUnauthorized());
+    }
+
+    @Test void blockedDomainsAndHealthRemainProtectedAndPublic() throws Exception {
+        mvc.perform(post("/shorten").header("X-API-Key", "test-enterprise")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"url\":\"https://sub.example.invalid/\"}"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("blocked_domain"));
+        mvc.perform(get("/health")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("ok"));
+        mvc.perform(post("/shorten").header("X-API-Key", "test-enterprise")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"url\":\"https://192.0.2.1/\"}"))
+                .andExpect(status().isBadRequest());
+    }
+
+    @Test void requiredAuthStillAllowsValidBatchStatsAndPublicRedirectAndHealth() throws Exception {
+        String body = mvc.perform(post("/shorten").header("X-API-Key", "test-standard")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"url\":\"https://8.8.8.8/\"}"))
+                .andExpect(status().isCreated()).andReturn().getResponse().getContentAsString();
+        String code = json.readTree(body).get("code").asText();
+        mvc.perform(post("/shorten/batch").header("X-API-Key", "test-enterprise")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"items\":[{\"url\":\"https://8.8.8.8/\"},{\"url\":\"https://127.0.0.1/\"}]}"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.succeeded").value(1))
+                .andExpect(jsonPath("$.failed").value(1));
+        mvc.perform(get("/stats/" + code).header("X-API-Key", "test-enterprise"))
+                .andExpect(status().isOk());
+        mvc.perform(get("/" + code)).andExpect(status().isFound())
+                .andExpect(header().string("Location", "https://8.8.8.8/"));
+        mvc.perform(get("/health")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.status").value("ok"));
+    }
+
+    @Test void numericReservedAddressRangesAreRejected() throws Exception {
+        for (String url : java.util.List.of(
+                "https://100.64.0.1/", "https://192.0.2.1/", "https://198.51.100.1/",
+                "https://203.0.113.1/", "https://[fc00::1]/", "https://[2001:db8::1]/",
+                "https://[::ffff:127.0.0.1]/")) {
+            mvc.perform(post("/shorten").header("X-API-Key", "test-standard")
+                            .contentType(MediaType.APPLICATION_JSON)
+                            .content("{\"url\":\"" + url + "\"}"))
+                    .andExpect(status().isBadRequest());
+        }
+        repository.saveAndFlush(new UrlMapping("reserved-test", "https://100.64.0.1/",
+                java.time.Instant.now(), null));
+        mvc.perform(get("/reserved-test")).andExpect(status().isGone());
+    }
+
+    @Test void invalidMaximumTtlConfigurationFailsExplicitly() {
+        for (long value : new long[] {0, -1, 2592001}) {
+            IllegalStateException error = assertThrows(IllegalStateException.class,
+                    () -> new UrlShortenerService(null, null, "", value, ""));
+            assertTrue(error.getMessage().contains("shortener.max-ttl-seconds"));
+        }
+    }
+
+    @Test void maximumTtlAcceptsThirtyDaysAndRejectsNonPositive() throws Exception {
+        mvc.perform(post("/shorten").header("X-API-Key", "test-standard")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"url\":\"https://8.8.8.8/\",\"ttlSeconds\":2592000}"))
+                .andExpect(status().isCreated());
+        mvc.perform(post("/shorten").header("X-API-Key", "test-standard")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"url\":\"https://8.8.8.8/\",\"ttlSeconds\":0}"))
+                .andExpect(status().isBadRequest()).andExpect(jsonPath("$.error").value("ttl_exceeded"));
+    }
+}
+
+@SpringBootTest(properties = {
+        "shortener.require-api-key=false",
+        "shortener.standard-api-key=test-standard",
+        "shortener.enterprise-api-key=test-enterprise"
+})
+@AutoConfigureMockMvc
+class EnterpriseOptionalAuthTest {
+    @Autowired MockMvc mvc;
+
+    @Test void anonymousCreateStatsAndBatchAllowedButSuppliedInvalidKeysRejected() throws Exception {
+        mvc.perform(post("/shorten").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"url\":\"https://8.8.8.8/\"}"))
+                .andExpect(status().isCreated());
+        mvc.perform(post("/shorten").header("X-API-Key", "")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"url\":\"https://8.8.8.8/\"}"))
+                .andExpect(status().isUnauthorized());
+        mvc.perform(post("/shorten").header("X-API-Key", "invalid")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"url\":\"https://8.8.8.8/\"}"))
+                .andExpect(status().isUnauthorized());
+        mvc.perform(post("/shorten/batch").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"items\":[{\"url\":\"https://8.8.8.8/\"}]}"))
+                .andExpect(status().isOk());
+        mvc.perform(post("/shorten/batch").header("X-API-Key", "")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"items\":[{\"url\":\"https://8.8.8.8/\"}]}"))
+                .andExpect(status().isUnauthorized());
+        mvc.perform(post("/shorten/batch").header("X-API-Key", "invalid")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"items\":[{\"url\":\"https://8.8.8.8/\"}]}"))
+                .andExpect(status().isUnauthorized());
+        mvc.perform(get("/stats/not-found")).andExpect(status().isNotFound());
+        mvc.perform(get("/stats/not-found").header("X-API-Key", ""))
+                .andExpect(status().isUnauthorized());
+        mvc.perform(get("/stats/not-found").header("X-API-Key", "invalid"))
+                .andExpect(status().isUnauthorized());
+        mvc.perform(get("/health")).andExpect(status().isOk());
+    }
+}

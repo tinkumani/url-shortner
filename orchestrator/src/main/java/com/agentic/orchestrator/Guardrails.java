@@ -9,6 +9,14 @@ import java.nio.file.StandardCopyOption;
 import java.nio.file.SimpleFileVisitor;
 import java.nio.file.FileVisitResult;
 import java.nio.file.attribute.BasicFileAttributes;
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.HexFormat;
+import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.regex.Pattern;
 
 public final class Guardrails {
@@ -16,6 +24,8 @@ public final class Guardrails {
             "(?i)\\b(?:api[_-]?key|password|secret|token)\\s*[:=]\\s*[\"'][^\"']{8,}[\"']");
     private static final Pattern PERMANENT_REDIRECT = Pattern.compile(
             "(?i)\\b(?:301|moved_permanently|permanent_redirect)\\b");
+    private static final Pattern DISABLED_TEST = Pattern.compile(
+            "@\\s*(?:org\\.junit\\.jupiter\\.api\\.)?(?:Disabled|org\\.junit\\.Ignore|Ignore)\\b");
     private Guardrails() {}
 
     public static final class PolicyException extends RuntimeException {
@@ -42,6 +52,88 @@ public final class Guardrails {
             if (Files.isSymbolicLink(current)) throw new PolicyException("symlink in target path");
         }
         return current;
+    }
+
+    public static boolean isTestFile(Path relative) {
+        List<String> parts = new ArrayList<>();
+        relative.forEach(part -> parts.add(part.toString()));
+        String fileName = relative.getFileName() == null ? "" : relative.getFileName().toString();
+        boolean inTestDirectory = parts.stream().anyMatch(part -> part.equals("test") || part.equals("tests"));
+        boolean javaTestLayout = hasAdjacentComponents(parts, "src", "test");
+        if (fileName.endsWith(".java"))
+            return inTestDirectory || javaTestLayout || fileName.endsWith("Test.java");
+        if (!fileName.endsWith(".py")) return false;
+        return inTestDirectory || fileName.startsWith("test") || fileName.endsWith("_test.py");
+    }
+
+    public static Map<String, String> captureTestBaselines(Path target) throws IOException {
+        return discoverTestFiles(target);
+    }
+
+    public static Map<String, String> discoverTestFiles(Path target) throws IOException {
+        Path root = target.toAbsolutePath().normalize();
+        BasicFileAttributes rootAttributes = Files.readAttributes(root, BasicFileAttributes.class,
+                LinkOption.NOFOLLOW_LINKS);
+        if (!rootAttributes.isDirectory() || rootAttributes.isSymbolicLink())
+            throw new IOException("test target must be a real directory");
+
+        Map<String, String> hashes = new HashMap<>();
+        Files.walkFileTree(root, new SimpleFileVisitor<>() {
+            @Override
+            public FileVisitResult preVisitDirectory(Path directory, BasicFileAttributes attributes) throws IOException {
+                if (attributes.isSymbolicLink()) throw new IOException("symlink in target test tree");
+                return FileVisitResult.CONTINUE;
+            }
+
+            @Override
+            public FileVisitResult visitFile(Path file, BasicFileAttributes attributes) throws IOException {
+                if (attributes.isSymbolicLink()) throw new IOException("symlink in target test tree");
+                if (!attributes.isRegularFile()) throw new IOException("non-regular file in target tree");
+                Path relative = root.relativize(file);
+                if (isTestFile(relative)) hashes.put(relative.toString(), sha256(file));
+                return FileVisitResult.CONTINUE;
+            }
+
+            @Override
+            public FileVisitResult visitFileFailed(Path file, IOException error) throws IOException {
+                throw new IOException("unable to inspect target test tree: " + file, error);
+            }
+        });
+        return Map.copyOf(hashes);
+    }
+
+    public static void verifyTestFiles(Path target, Map<String, String> expected) throws IOException {
+        Map<String, String> actual = discoverTestFiles(target);
+        if (!actual.equals(expected)) {
+            Set<String> missing = new java.util.HashSet<>(expected.keySet());
+            missing.removeAll(actual.keySet());
+            Set<String> added = new java.util.HashSet<>(actual.keySet());
+            added.removeAll(expected.keySet());
+            Set<String> changed = new java.util.HashSet<>(expected.keySet());
+            changed.retainAll(actual.keySet());
+            changed.removeIf(path -> expected.get(path).equals(actual.get(path)));
+            throw new IOException("target test integrity violation (modified=" + changed
+                    + ", deleted=" + missing + ", added=" + added + ")");
+        }
+    }
+
+    public static void validateNewTestContent(Path relative, String content) {
+        if (isTestFile(relative) && DISABLED_TEST.matcher(content).find())
+            throw new PolicyException("new target test uses @Disabled or @Ignore: " + relative);
+    }
+
+    private static boolean hasAdjacentComponents(List<String> parts, String first, String second) {
+        for (int i = 0; i + 1 < parts.size(); i++)
+            if (parts.get(i).equals(first) && parts.get(i + 1).equals(second)) return true;
+        return false;
+    }
+
+    private static String sha256(Path file) throws IOException {
+        try {
+            return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(Files.readAllBytes(file)));
+        } catch (NoSuchAlgorithmException error) {
+            throw new IllegalStateException("SHA-256 unavailable", error);
+        }
     }
 
     private static void copyTree(Path source, Path destination) throws IOException {

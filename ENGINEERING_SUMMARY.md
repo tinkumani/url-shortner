@@ -28,15 +28,15 @@ ceiling, 302 redirects and a bounded background analytics queue.
 | [`02_brownfield`](./runs/02_brownfield/) | Six stages succeeded; architecture and release were approved. |
 | [`03_ambiguous_replan`](./runs/03_ambiguous_replan/) | Six stages succeeded; requirements, architecture and release were approved. The audit contains **no** hash-drift or invalidation events. |
 
-Each saved Java run reports zero retries and rollbacks. The replay labels
-share the same source templates; the artifacts do not establish distinct
-semantic implementations for the three scenarios. The Java drift JUnit test
+Each saved Java run reports zero retries and rollbacks. Those historical runs
+predate scenario-specific templates and do not establish distinct semantic
+implementations. Current replay templates distinguish core, batch/analytics
+and enterprise scenarios. The Java drift JUnit test
 separately verifies re-execution after an upstream edit. Audit records report
 stage outcomes, not the Maven test console output.
 
-The local Surefire reports available during this review show four Java
-orchestrator tests and two Spring integration tests passing. They are local
-build outputs, not archived run evidence. Reproduce from the root with:
+Local Surefire reports are build outputs, not archived run evidence. Reproduce
+validation from the root with:
 
 ```sh
 ./mvnw -f orchestrator/pom.xml test
@@ -45,9 +45,10 @@ build outputs, not archived run evidence. Reproduce from the root with:
 ```
 
 See the [Java replay commands](./README.md#java-replay-scenarios) for all
-three scenarios and an isolated target. Java generated tests cannot overwrite
-differing existing test files, but these path checks and content policies are
-not a sandbox or a complete test-tampering defense. Destination validation
+three scenarios and an isolated target. Both control planes hash existing test
+files and reject modifications or deletions; new tests cannot be disabled by
+the recognized markers. These checks are not a sandbox or a complete
+test-tampering defense. Destination validation
 and DNS checks are not a substitute for an independent security review.
 
 ## Python implementation
@@ -86,10 +87,9 @@ request rather than asserting compliance with unseen text.
    the [README replay steps](./README.md#replay-the-three-python-scenarios) to
    produce a new trace.
 
-Current validation: 12 orchestrator and 27 service tests passed with Python
-3.13.2 in this review. The suite uses local HTTP and mocked destination DNS;
+The Python suite uses local HTTP and mocked destination DNS;
 it is not evidence that a live provider or production deployment was tested.
-Replay approval and a successful testing node alone are not test results.
+Historical replay approvals do not establish that tests were executed.
 
 ## Key engineering trade-offs
 
@@ -127,12 +127,12 @@ content is not sandboxed. The service redirects rather than fetching target
 content; the live API adapter validates a hostname before its HTTP client
 connects, so DNS rebinding/redirect behavior still warrants independent review.
 
-The engine limits retries and snapshots for rollback, but **does not prevent
-test tampering**: generated implementation files may replace existing tests,
-and the testing stage does not execute them. Preserve an independent baseline,
-review diffs and approvals, and run tests outside the agent's write scope
-before release. Fixture baseline hashes are informative, not enforced. The
-orchestrator also does not enforce a human-approved file allowlist.
+The engines limit retries, snapshot for rollback and enforce byte-for-byte
+baselines for pre-existing test files. Python executes target `unittest` after
+implementation and fails closed on zero tests; Java executes target Maven
+tests. Disabled-test checks and hashes cannot prove semantic test integrity or
+isolate untrusted code. Preserve independent baselines and review results.
+The orchestrator does not enforce a human-approved file allowlist.
 
 ## Assumptions and prototype limitations
 
@@ -140,7 +140,7 @@ orchestrator also does not enforce a human-approved file allowlist.
   fixtures; it cannot semantically adapt implementation to upstream edits.
   Live mode passes direct upstream artifacts to a provider, but adaptive
   generation and correctness are not guaranteed; it does not automatically
-  ingest the target source or execute tests.
+  ingest the target source.
 - This is a single-node SQLite/in-memory-cache and in-memory-queue prototype.
   Distributed deployment would need shared durable storage, rate limits and
   analytics infrastructure, such as appropriately designed PostgreSQL and

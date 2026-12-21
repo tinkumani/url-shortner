@@ -10,6 +10,8 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.EnumMap;
 import java.util.EnumSet;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -43,6 +45,9 @@ public final class Engine {
     private final TestRunner testRunner;
     private final Telemetry telemetry;
     private final boolean ambiguous;
+    private final Object testIntegrityLock = new Object();
+    private Map<String, String> initialTestBaselines = Map.of();
+    private Map<String, String> expectedTestFiles = Map.of();
     private Model.RunState state = Model.RunState.initial();
     private final Map<Model.Stage, String> approved = new EnumMap<>(Model.Stage.class);
 
@@ -69,12 +74,17 @@ public final class Engine {
     private synchronized void hash(Model.Stage stage, String hash) { state = state.artifact(stage, hash); }
 
     public void run() throws Exception {
+        synchronized (testIntegrityLock) {
+            initialTestBaselines = Guardrails.captureTestBaselines(target);
+            expectedTestFiles = initialTestBaselines;
+        }
         Path snapshot = Guardrails.snapshotDirectory(target);
         boolean completed = false;
         boolean restored = false;
         try {
             telemetry.audit("run_started", "orchestrator", null, Map.of());
             schedule();
+            verifyTestIntegrity();
             telemetry.audit("run_succeeded", "orchestrator", null, Map.of());
             completed = true;
         } catch (Exception failure) {
@@ -137,6 +147,7 @@ public final class Engine {
     }
 
     private void execute(Model.Stage stage) throws Exception {
+        verifyTestIntegrity();
         synchronized (this) {
             if (state.safeStop() || DEPS.get(stage).stream().anyMatch(dep -> !done(dep)))
                 throw new IllegalStateException("entry gate blocked " + stage);
@@ -157,24 +168,13 @@ public final class Engine {
                 Output output;
                 try { output = agent.generate(stage, Map.copyOf(upstream), feedback); }
                 finally { telemetry.ai((System.nanoTime() - started) / 1e9); }
+                verifyTestIntegrity();
                 Guardrails.validateContent(output.content());
                 if (!output.files().isEmpty() && stage != IMPLEMENTATION && stage != TESTING)
                     throw new Guardrails.PolicyException("files are not allowed in this stage");
-                for (var entry : output.files().entrySet()) {
-                    Guardrails.validateContent(entry.getValue());
-                    Path relative = Path.of(entry.getKey()).normalize();
-                    if ((stage == IMPLEMENTATION && relative.startsWith(Path.of("src", "test")))
-                            || (stage == TESTING && !relative.startsWith(Path.of("src", "test"))))
-                        throw new SecurityException("stage is not permitted to write this path");
-                    Path path;
-                    try { path = Guardrails.safeDestination(target, entry.getKey()); }
-                    catch (Guardrails.PolicyException ex) { throw new SecurityException(ex.getMessage(), ex); }
-                    if (stage == TESTING && Files.exists(path) && !Files.readString(path).equals(entry.getValue()))
-                        throw new SecurityException("refusing to overwrite an existing test");
-                    Files.createDirectories(path.getParent());
-                    Files.writeString(path, entry.getValue(), StandardCharsets.UTF_8);
-                }
-                if (stage == TESTING) testRunner.run();
+                applyFiles(stage, output.files());
+                if (stage == TESTING) runTestGate();
+                verifyTestIntegrity();
                 StringBuilder recorded = new StringBuilder(output.content()).append('\n');
                 output.files().entrySet().stream().sorted(Map.Entry.comparingByKey())
                         .forEach(entry -> recorded.append(entry.getKey()).append(" sha256=")
@@ -200,6 +200,107 @@ public final class Engine {
                 }
             }
         }
+    }
+
+    private void applyFiles(Model.Stage stage, Map<String, String> files) throws IOException {
+        synchronized (testIntegrityLock) {
+            verifyTestIntegrityLocked();
+            Map<String, String> before = expectedTestFiles;
+            Set<String> outputTestFiles = new HashSet<>();
+            for (var entry : files.entrySet()) {
+                Guardrails.validateContent(entry.getValue());
+                Path relative = Path.of(entry.getKey()).normalize();
+                boolean testOutputPath = isTestOutputPath(relative);
+                boolean testFile = Guardrails.isTestFile(relative);
+                if ((stage == IMPLEMENTATION && testOutputPath) || (stage == TESTING && !testOutputPath))
+                    throw new SecurityException("stage is not permitted to write this path");
+                if (testFile) {
+                    outputTestFiles.add(relative.toString());
+                    if (stage == TESTING && !initialTestBaselines.containsKey(relative.toString())) {
+                        try { Guardrails.validateNewTestContent(relative, entry.getValue()); }
+                        catch (Guardrails.PolicyException error) { throw new SecurityException(error.getMessage(), error); }
+                    }
+                }
+                Path path;
+                try { path = Guardrails.safeDestination(target, entry.getKey()); }
+                catch (Guardrails.PolicyException ex) { throw new SecurityException(ex.getMessage(), ex); }
+                if (stage == TESTING && Files.exists(path) && !Files.readString(path).equals(entry.getValue()))
+                    throw new SecurityException("refusing to overwrite an existing test");
+            }
+            for (var entry : files.entrySet()) {
+                Path path = Guardrails.safeDestination(target, entry.getKey());
+                Files.createDirectories(path.getParent());
+                Files.writeString(path, entry.getValue(), StandardCharsets.UTF_8);
+            }
+
+            Map<String, String> actual;
+            try { actual = Guardrails.discoverTestFiles(target); }
+            catch (IOException error) { throw new SecurityException("unable to discover target tests", error); }
+            verifyExpectedTestsPresent(before, actual);
+            Set<String> added = new HashSet<>(actual.keySet());
+            added.removeAll(before.keySet());
+            if (stage != TESTING && !added.isEmpty())
+                throw new SecurityException("stage added target tests outside the testing stage");
+            Set<String> allowedNewFiles = new HashSet<>(outputTestFiles);
+            allowedNewFiles.removeAll(before.keySet());
+            if (!added.equals(allowedNewFiles))
+                throw new SecurityException("testing stage changed target test paths outside its output");
+            for (String file : added) {
+                try {
+                    Guardrails.validateNewTestContent(Path.of(file), Files.readString(target.resolve(file)));
+                } catch (Guardrails.PolicyException error) {
+                    throw new SecurityException(error.getMessage(), error);
+                }
+            }
+            expectedTestFiles = actual;
+        }
+    }
+
+    private void runTestGate() throws Exception {
+        Map<String, String> before;
+        synchronized (testIntegrityLock) {
+            verifyTestIntegrityLocked();
+            before = Map.copyOf(expectedTestFiles);
+        }
+        Exception testFailure = null;
+        try {
+            testRunner.run();
+        } catch (Exception failure) {
+            testFailure = failure;
+        }
+        try {
+            synchronized (testIntegrityLock) {
+                Guardrails.verifyTestFiles(target, before);
+            }
+        } catch (IOException | SecurityException integrityFailure) {
+            SecurityException failure = new SecurityException("target tests changed during test execution", integrityFailure);
+            if (testFailure != null) failure.addSuppressed(testFailure);
+            throw failure;
+        }
+        if (testFailure != null) throw testFailure;
+    }
+
+    private void verifyTestIntegrity() {
+        synchronized (testIntegrityLock) { verifyTestIntegrityLocked(); }
+    }
+
+    private void verifyTestIntegrityLocked() {
+        try {
+            Guardrails.verifyTestFiles(target, expectedTestFiles);
+        } catch (IOException error) {
+            throw new SecurityException("target test integrity check failed", error);
+        }
+    }
+
+    private static void verifyExpectedTestsPresent(Map<String, String> expected, Map<String, String> actual) {
+        for (var entry : expected.entrySet()) {
+            if (!entry.getValue().equals(actual.get(entry.getKey())))
+                throw new SecurityException("pre-existing target test changed or was deleted: " + entry.getKey());
+        }
+    }
+
+    private static boolean isTestOutputPath(Path relative) {
+        return relative.startsWith(Path.of("src", "test")) || Guardrails.isTestFile(relative);
     }
 
     private void approve(Model.Stage stage) throws Exception {

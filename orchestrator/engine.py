@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -13,8 +15,10 @@ from .guardrails import (
     PolicyViolation,
     TargetSnapshot,
     apply_implementation_output,
-    validate_output_text,
+    capture_test_baseline,
     parse_implementation_output,
+    validate_output_text,
+    verify_test_baseline,
 )
 from .state import (
     NODE_DEPENDENCIES,
@@ -105,6 +109,7 @@ class Orchestrator:
             for name, dependencies in NODE_DEPENDENCIES.items()
         }
         self._approved_hashes: dict[str, str] = {}
+        self._test_baseline: dict[Path, str] = {}
 
     def run(self) -> None:
         snapshot: TargetSnapshot | None = None
@@ -114,6 +119,7 @@ class Orchestrator:
             snapshot = TargetSnapshot.create(
                 self.state.target, self.state.correlation_id
             )
+            self._test_baseline = capture_test_baseline(self.state.target)
             self.state.telemetry.audit(
                 "run_started",
                 actor="orchestrator",
@@ -121,6 +127,7 @@ class Orchestrator:
                 target=str(self.state.target),
             )
             self._schedule()
+            verify_test_baseline(self.state.target, self._test_baseline)
             completed = True
             self.state.telemetry.audit("run_succeeded", actor="orchestrator")
         except Exception as exc:
@@ -187,9 +194,12 @@ class Orchestrator:
                 node
                 for node in PARALLEL_NODES
                 if self.state.nodes[node].status != NodeStatus.SUCCEEDED
+                and all(self.state.nodes[dependency].status == NodeStatus.SUCCEEDED
+                        for dependency in NODE_DEPENDENCIES[node])
             ]
             if pending_parallel:
                 self._execute_parallel(pending_parallel)
+                continue
 
             if all(
                 self.state.nodes[node].status == NodeStatus.SUCCEEDED
@@ -264,6 +274,7 @@ class Orchestrator:
             )
             started = time.monotonic()
             try:
+                verify_test_baseline(self.state.target, self._test_baseline)
                 upstream = self._upstream_artifacts(node)
                 agent_started = time.monotonic()
                 try:
@@ -280,6 +291,12 @@ class Orchestrator:
                 spec.exit_gate(output)
                 if node == "implementation":
                     apply_implementation_output(self.state.target, output)
+                if node == "testing":
+                    try:
+                        self._run_target_tests()
+                    finally:
+                        verify_test_baseline(self.state.target, self._test_baseline)
+                verify_test_baseline(self.state.target, self._test_baseline)
                 digest = self.state.write_artifact(node, output, actor="ai")
                 node_state.output_hash = digest
                 node_state.status = NodeStatus.SUCCEEDED
@@ -337,6 +354,34 @@ class Orchestrator:
                     attempt=attempt + 1,
                     feedback_injected=True,
                 )
+
+    def _run_target_tests(self) -> None:
+        if not (self.state.target / "tests").is_dir():
+            raise PolicyViolation("Quality Gate Violation: Zero tests discovered in target directory")
+        runner = (
+            "import sys, unittest; "
+            "suite = unittest.defaultTestLoader.discover('tests'); "
+            "result = unittest.TextTestRunner(verbosity=2).run(suite); "
+            "sys.exit(5 if result.testsRun == 0 else (0 if result.wasSuccessful() else 1))"
+        )
+        try:
+            result = subprocess.run(
+                [sys.executable, "-c", runner],
+                cwd=self.state.target,
+                capture_output=True,
+                text=True,
+                timeout=120,
+                check=False,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise PolicyViolation("Quality Gate Violation: Target tests timed out") from exc
+        except OSError as exc:
+            raise PolicyViolation("Quality Gate Violation: Unable to execute target tests") from exc
+        if result.returncode == 5:
+            raise PolicyViolation("Quality Gate Violation: Zero tests discovered in target directory")
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout).strip()
+            raise PolicyViolation(f"Quality Gate Violation: Target tests failed:\n{detail}")
 
     def _upstream_artifacts(self, node: str) -> dict[str, str]:
         upstream: dict[str, str] = {}

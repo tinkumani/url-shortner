@@ -1,3 +1,9 @@
 spring.datasource.url=jdbc:h2:mem:shortener;DB_CLOSE_DELAY=-1
 spring.jpa.hibernate.ddl-auto=update
 spring.jpa.open-in-view=false
+shortener.require-api-key=${SHORTENER_REQUIRE_API_KEY:false}
+shortener.standard-api-key=${SHORTENER_STANDARD_API_KEY:}
+shortener.enterprise-api-key=${SHORTENER_ENTERPRISE_API_KEY:}
+shortener.blocked-domains=${SHORTENER_BLOCKED_DOMAINS:}
+shortener.max-ttl-seconds=${SHORTENER_MAX_TTL_SECONDS:2592000}
+shortener.default-ttl-seconds=${SHORTENER_DEFAULT_TTL_SECONDS:}

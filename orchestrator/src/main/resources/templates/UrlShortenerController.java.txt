@@ -1,9 +1,7 @@
 package com.agentic.shortener;
 
 import java.time.Instant;
-import java.util.ArrayList;
 import java.util.LinkedHashMap;
-import java.util.List;
 import java.util.Map;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
@@ -15,7 +13,6 @@ public class UrlShortenerController {
     private final UrlShortenerService service;
     public UrlShortenerController(UrlShortenerService service) { this.service = service; }
     public record CreateRequest(String url, Long ttlSeconds) {}
-    public record BatchRequest(List<CreateRequest> items) {}
 
     @PostMapping("/shorten")
     public ResponseEntity<?> shorten(@RequestBody CreateRequest request) {
@@ -27,32 +24,7 @@ public class UrlShortenerController {
         }
     }
 
-    @PostMapping("/shorten/batch")
-    public ResponseEntity<?> batch(@RequestBody BatchRequest request) {
-        if (request.items() == null || request.items().isEmpty() || request.items().size() > 50)
-            return ResponseEntity.badRequest().body(Map.of("error", "items must contain 1 to 50 entries"));
-        List<Map<String, Object>> results = new ArrayList<>();
-        int succeeded = 0;
-        for (int i = 0; i < request.items().size(); i++) {
-            Map<String, Object> result = new LinkedHashMap<>();
-            result.put("index", i);
-            CreateRequest item = request.items().get(i);
-            try {
-                if (item == null) throw new IllegalArgumentException("item required");
-                result.putAll(created(service.create(item.url(), item.ttlSeconds())));
-                result.put("ok", true);
-                succeeded++;
-            } catch (IllegalArgumentException ex) {
-                result.put("ok", false);
-                result.put("error", ex.getMessage());
-            }
-            results.add(result);
-        }
-        return ResponseEntity.ok(Map.of("results", results, "succeeded", succeeded,
-                "failed", results.size() - succeeded));
-    }
-
-    @GetMapping("/{code:[A-Za-z0-9]+}")
+    @GetMapping("/{code:[A-Za-z0-9_-]+}")
     public ResponseEntity<?> redirect(@PathVariable("code") String code) {
         var found = service.find(code);
         if (found.isEmpty()) return ResponseEntity.notFound().build();
@@ -76,11 +48,7 @@ public class UrlShortenerController {
     }
 
     @GetMapping("/health")
-    public Map<String, Object> health(@RequestParam(name = "analytics", defaultValue = "false") boolean analytics) {
-        if (!analytics) return Map.of("status", "ok");
-        return Map.of("status", "ok", "bufferedPending", service.pending(),
-                "droppedEvents", service.dropped(), "failedFlushes", service.failed());
-    }
+    public Map<String, Object> health() { return Map.of("status", "ok"); }
 
     private Map<String, Object> created(UrlMapping mapping) {
         Map<String, Object> result = new LinkedHashMap<>();

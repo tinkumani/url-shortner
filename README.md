@@ -57,10 +57,17 @@ gates. Inspect that run's `audit_trace.jsonl` for `artifact_hash_drift` and
 `node_invalidated`. An edit at the initial requirements gate happens before
 downstream stages run.
 
-Replay uses the same static source templates for all three scenario labels;
-it does not synthesize scenario-specific code from edits. Testing refuses to
-overwrite a differing existing test. Use a fresh run directory each time,
-because audits append.
+Replay uses scenario-specific static templates: greenfield supplies the core
+API, brownfield adds batch shortening and buffered analytics, and ambiguous
+adds enterprise hardening. Replay does not synthesize code from edits. Existing
+tests are protected byte-for-byte; additional tests use separate files. Use a
+fresh run directory each time, because audits append.
+
+The ambiguous Java service accepts keys configured through
+`shortener.standard-api-key` and `shortener.enterprise-api-key`.
+`shortener.require-api-key` defaults to `false`; an invalid supplied key is
+always rejected. Supply credentials through approved external configuration,
+not source control. Redirect and health endpoints remain public.
 
 Recorded Java artifacts, audit traces and metrics are available at
 [`runs/01_greenfield/`](./runs/01_greenfield/),
@@ -116,10 +123,9 @@ python3 -m unittest discover -s orchestrator/tests -v
 (cd target_service && python3 -m unittest discover -s tests -v)
 ```
 
-The current suites contain 12 orchestrator and 27 service tests (39 total).
 Run the service suite from its directory because its tests import `app`.
-The testing node in a replay produces a recorded document; it does **not**
-execute these commands.
+The testing node executes `unittest` against the target after implementation;
+failures, timeouts, and zero discovered tests fail the gate.
 
 ## Replay the three Python scenarios
 
@@ -127,8 +133,8 @@ execute these commands.
 the architecture approval, and rollback replaces the *entire* target
 directory. Do not run these examples against a live database or an active
 service. Back up important data and keep the live SQLite database and WAL
-outside the target. Fixture baseline hashes are documented in the brownfield
-and ambiguous architecture artifacts; the engine does not enforce them.
+outside the target. Existing test files are protected with SHA-256 baselines;
+incompatible fixture replacements fail rather than overwrite those tests.
 
 The following sequence starts with an empty target, then applies the
 brownfield and enterprise fixtures to the preceding scenario's result.
@@ -176,7 +182,7 @@ Live mode sends prompts to a provider and can replace target files. It does
 not load the fixture or automatically provide the target source tree to the
 agent. It passes the requirement and direct upstream artifacts, so results
 may differ from replay and are not guaranteed to adapt to edits. Review
-outputs and run tests independently. Use a disposable workspace and do not
+outputs and independently review test results. Use a disposable workspace and do not
 send confidential code or secrets to a provider.
 
 For the API provider, configure `ORCHESTRATOR_LLM_API_URL` (a public HTTPS
@@ -203,7 +209,8 @@ python3 -m orchestrator.main --mode live --provider api --requirements-ambiguous
 ```
 
 The copies represent the **current** service, not historical scenario
-baselines. The CLI has no automatic service-code ingestion or test execution.
+baselines. The CLI has no automatic service-code ingestion; its testing gate
+executes the target's `unittest` suite.
 
 ## Run and exercise the Python service
 

@@ -1,0 +1,74 @@
+package com.agentic.shortener;
+
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.*;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.*;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Test;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
+import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.http.MediaType;
+import org.springframework.test.web.servlet.MockMvc;
+
+@SpringBootTest
+@AutoConfigureMockMvc
+class BrownfieldBatchTest {
+    @Autowired MockMvc mvc;
+    @Autowired ObjectMapper json;
+    @Autowired UrlShortenerService service;
+    @Autowired UrlMappingRepository repository;
+
+    @Test void batchReturnsOrderedPartialResultsAndAnalyticsIsBounded() throws Exception {
+        String body = mvc.perform(post("/shorten/batch").contentType(MediaType.APPLICATION_JSON)
+                .content("{\"items\":[{\"url\":\"https://8.8.8.8/\"},{\"url\":\"https://127.0.0.1/\"}]}"))
+                .andExpect(status().isOk()).andReturn().getResponse().getContentAsString();
+        JsonNode result = json.readTree(body);
+        Assertions.assertEquals(1, result.get("succeeded").asInt());
+        Assertions.assertEquals(1, result.get("failed").asInt());
+        Assertions.assertEquals(0, result.get("results").get(0).get("index").asInt());
+        Assertions.assertTrue(result.get("results").get(0).get("ok").asBoolean());
+        Assertions.assertEquals(1, result.get("results").get(1).get("index").asInt());
+        Assertions.assertFalse(result.get("results").get(1).get("ok").asBoolean());
+        Assertions.assertTrue(repository.findByShortCode(result.get("results").get(0).get("code").asText()).isPresent());
+    }
+
+    @Test void batchEnvelopeIsLimitedAndAliasIsValidated() throws Exception {
+        mvc.perform(post("/shorten/batch").contentType(MediaType.APPLICATION_JSON).content("{\"items\":[]}"))
+                .andExpect(status().isBadRequest());
+        String fifty = "{\"items\":[";
+        for (int i=0;i<50;i++) fifty += (i==0?"":",")+"{\"url\":\"https://8.8.8.8/?i="+i+"\"}";
+        fifty += "]}";
+        mvc.perform(post("/shorten/batch").contentType(MediaType.APPLICATION_JSON).content(fifty))
+                .andExpect(status().isOk()).andExpect(jsonPath("$.succeeded").value(50));
+        StringBuilder fiftyOne = new StringBuilder("{\"items\":[");
+        for (int i=0;i<51;i++) fiftyOne.append(i==0?"":",").append("{\"url\":\"https://8.8.8.8/?i=").append(i).append("\"}");
+        fiftyOne.append("]}");
+        mvc.perform(post("/shorten/batch").contentType(MediaType.APPLICATION_JSON).content(fiftyOne.toString()))
+                .andExpect(status().isBadRequest());
+        mvc.perform(post("/shorten").contentType(MediaType.APPLICATION_JSON)
+                .content("{\"url\":\"https://8.8.8.8/\",\"customAlias\":\"bad alias\"}"))
+                .andExpect(status().isBadRequest());
+        mvc.perform(post("/shorten").contentType(MediaType.APPLICATION_JSON)
+                .content("{\"url\":\"https://8.8.8.8/\",\"customAlias\":\"health\"}"))
+                .andExpect(status().isBadRequest());
+    }
+
+    @Test void redirectEnqueuesAndFlushesAnalyticsForEventualStats() throws Exception {
+        String body = mvc.perform(post("/shorten").contentType(MediaType.APPLICATION_JSON)
+                        .content("{\"url\":\"https://8.8.8.8/\",\"ttlSeconds\":60,\"customAlias\":\"batch-ok_1\"}"))
+                .andExpect(status().isCreated()).andReturn().getResponse().getContentAsString();
+        String code = json.readTree(body).get("code").asText();
+        Assertions.assertEquals("batch-ok_1", code);
+        mvc.perform(get("/batch-ok_1")).andExpect(status().isFound())
+                .andExpect(header().string("Location", "https://8.8.8.8/"));
+        service.flush();
+        mvc.perform(get("/stats/batch-ok_1")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.clickCount").value(1));
+        mvc.perform(get("/health").param("analytics", "true")).andExpect(status().isOk())
+                .andExpect(jsonPath("$.bufferedPending").value(0))
+                .andExpect(jsonPath("$.droppedEvents").exists());
+    }
+}

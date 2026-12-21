@@ -1,5 +1,8 @@
 # System architecture
 
+The approved audit-hardening changes are described in
+[`IMPACT_ANALYSIS.md`](./IMPACT_ANALYSIS.md).
+
 ## Proposed Java 17+ Maven workspace
 
 **Status: wrapper revision approved by the operator.** The existing Python
@@ -42,9 +45,8 @@ REQUIREMENTS -> ARCHITECTURE --approval--> IMPLEMENTATION -> TESTING --+
                                       +--> DOCUMENTATION --------------+--> RELEASE_READINESS
 ```
 
-The Java graph deliberately differs from the existing Python graph: Java
-testing depends on implementation, while documentation can run concurrently
-with implementation. A synchronization barrier waits for both testing and
+Both graphs make testing depend on implementation, while documentation can
+run concurrently with implementation. A synchronization barrier waits for both testing and
 documentation before release readiness. Stages have immutable run-state
 snapshots, dependency-aware entry checks and output-specific exit checks.
 `CompletableFuture` executes eligible work in parallel while preserving the
@@ -181,17 +183,18 @@ for the original orchestrator design and
 ## DAG and gates
 
 ```text
-requirements -> architecture -> +-> implementation -+
-                                 +-> testing --------+-> barrier -> release_readiness
-                                 +-> documentation --+
+requirements -> architecture -> implementation -> testing -------+
+                             \-> documentation --------------------+-> release_readiness
 ```
 
 Each node moves from pending to running to succeeded or failed. Entry checks
 require succeeded dependencies and no safe-stop; exit checks require nonempty
-policy-valid output and, for implementation, a JSON `files` map. The three
-middle nodes run concurrently; release waits for all three. Only implementation
-applies files. Testing and documentation outputs are artifacts, not automatic
-test execution or separate file writes.
+policy-valid output and, for implementation, a JSON `files` map. Implementation
+and documentation may run concurrently; testing follows implementation, and
+release waits for all three. Only implementation applies files. The testing
+gate runs target `unittest` discovery and fails on errors, timeout or zero tests.
+Existing test files are protected by SHA-256 baseline comparisons; new tests
+must be separate files. Replay and live outputs use the same policy gates.
 
 An `[AMBIGUOUS]` requirements artifact or `--requirements-ambiguous` opens a
 requirements HITL gate. Architecture and release readiness always require
@@ -227,7 +230,7 @@ are counted again. Logs are JSON on stderr.
 The service validates HTTP(S) destinations and public DNS answers on creation
 and again before redirect, with optional domain blocking. Orchestrator output
 paths are constrained to the target and checked for symlink escapes. These
-checks do not provide full isolation or automatic test-integrity enforcement.
+checks and test-integrity baselines are not a sandbox or proof of test quality.
 The snapshot covers the whole target directory, so stop the service and keep
 live SQLite data and WAL outside it before running. A run directory should be
 outside the target and unique per run.

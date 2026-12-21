@@ -16,7 +16,7 @@ NODE_DEPENDENCIES: dict[str, tuple[str, ...]] = {
     "requirements": (),
     "architecture": ("requirements",),
     "implementation": ("architecture",),
-    "testing": ("architecture",),
+    "testing": ("implementation",),
     "documentation": ("architecture",),
     "release_readiness": ("implementation", "testing", "documentation"),
 }

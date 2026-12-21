@@ -71,25 +71,35 @@ public final class OrchestratorApplication {
                     ? "[AMBIGUOUS] Clarify security, user needs and compatibility."
                     : "Build and verify a guarded Spring Boot URL shortener: " + scenario);
             case ARCHITECTURE -> Engine.Output.text("Spring Boot 3.3, JPA, H2, public destination validation, 302 redirects and bounded asynchronous analytics.");
-            case IMPLEMENTATION -> new Engine.Output("Generate URL shortener application.", templates(false));
-            case TESTING -> new Engine.Output("Generate integration tests and run the Maven test gate.", templates(true));
+            case IMPLEMENTATION -> new Engine.Output("Generate URL shortener application.", templates(false, scenario));
+            case TESTING -> new Engine.Output("Generate integration tests and run the Maven test gate.", templates(true, scenario));
             case DOCUMENTATION -> Engine.Output.text("Describe service endpoints and operational safeguards.");
             case RELEASE_READINESS -> Engine.Output.text("Review generated changes and Maven test results before release.");
         };
     }
 
-    private static Map<String, String> templates(boolean test) throws IOException {
+    private static Map<String, String> templates(boolean test, String scenario) throws IOException {
         Map<String, String> files = new LinkedHashMap<>();
         String main = "src/main/java/com/agentic/shortener/";
         if (!test) {
-            for (String name : new String[] {"UrlShortenerApplication", "UrlMapping", "UrlMappingRepository",
-                    "UrlShortenerService", "UrlShortenerController"}) {
+            for (String name : new String[] {"UrlShortenerApplication", "UrlMapping", "UrlMappingRepository"}) {
                 files.put(main + name + ".java", resource(name + ".java.txt"));
+            }
+            for (String name : new String[] {"UrlShortenerService", "UrlShortenerController"}) {
+                files.put(main + name + ".java", resource(scenario + "/" + name + ".java.txt"));
             }
             files.put("src/main/resources/application.properties", resource("application.properties.txt"));
         } else {
             files.put("src/test/java/com/agentic/shortener/UrlShortenerIntegrationTest.java",
                     resource("UrlShortenerIntegrationTest.java.txt"));
+            if ("brownfield".equals(scenario) || "ambiguous".equals(scenario)) {
+                files.put("src/test/java/com/agentic/shortener/BrownfieldBatchTest.java",
+                        resource("BrownfieldBatchTest.java.txt"));
+            }
+            if ("ambiguous".equals(scenario)) {
+                files.put("src/test/java/com/agentic/shortener/EnterpriseHardeningTest.java",
+                        resource("EnterpriseHardeningTest.java.txt"));
+            }
         }
         return files;
     }

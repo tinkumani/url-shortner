@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ast
+import hashlib
 import ipaddress
 import json
 import os
@@ -99,15 +101,102 @@ def _safe_destination(root: Path, relative_path: str) -> Path:
     return destination
 
 
+def _is_test_file(path: Path) -> bool:
+    in_tests = any(part in {"test", "tests"} for part in path.parts)
+    if path.suffix == ".java":
+        return in_tests or path.name.endswith("Test.java")
+    return path.suffix == ".py" and (
+        in_tests or path.name.startswith("test") or path.name.endswith("_test.py")
+    )
+
+
+def _raise_walk_error(error: OSError) -> None:
+    raise error
+
+
+def _test_files(target: Path) -> dict[Path, str]:
+    result: dict[Path, str] = {}
+    for root, directories, files in os.walk(target, followlinks=False, onerror=_raise_walk_error):
+        base = Path(root)
+        for name in directories:
+            path = base / name
+            if path.is_symlink():
+                raise PolicyViolation("symlink directory prevents test discovery")
+        for name in files:
+            path = base / name
+            relative = path.relative_to(target)
+            if _is_test_file(relative):
+                if path.is_symlink() or not path.is_file():
+                    raise PolicyViolation("test file must be a regular file")
+                result[relative] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return result
+
+
+def capture_test_baseline(target: Path) -> dict[Path, str]:
+    try:
+        return _test_files(target)
+    except OSError as exc:
+        raise PolicyViolation("unable to read existing test files") from exc
+
+
+def verify_test_baseline(target: Path, baseline: dict[Path, str]) -> None:
+    current = capture_test_baseline(target)
+    for path, digest in baseline.items():
+        if current.get(path) != digest:
+            raise PolicyViolation(f"existing test file changed or deleted: {path}")
+
+
+def _validate_new_test(content: str, path: str) -> None:
+    if path.endswith(".java"):
+        if re.search(r"@\s*(?:(?:org\.junit\.jupiter\.api|org\.junit)\.)?(?:Disabled|Ignore)\b", content):
+            raise PolicyViolation(f"disabled or skipped test in {path}")
+        return
+    try:
+        tree = ast.parse(content, filename=path)
+    except SyntaxError as exc:
+        raise PolicyViolation(f"invalid test source: {path}") from exc
+    disabled_names = {"skip", "skipIf", "skipUnless", "skipTest", "expectedFailure", "xfail"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "unittest":
+            disabled_names.update(
+                alias.asname for alias in node.names
+                if alias.name in disabled_names and alias.asname is not None
+            )
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            for decorator in node.decorator_list:
+                if isinstance(decorator, ast.Name) and decorator.id in disabled_names:
+                    raise PolicyViolation(f"disabled or skipped test in {path}")
+        if isinstance(node, ast.Call):
+            name = node.func.attr if isinstance(node.func, ast.Attribute) else (
+                node.func.id if isinstance(node.func, ast.Name) else ""
+            )
+            if name in disabled_names:
+                raise PolicyViolation(f"disabled or skipped test in {path}")
+        if isinstance(node, ast.Attribute) and node.attr in {"skip", "skipif", "expectedFailure", "xfail"}:
+            raise PolicyViolation(f"disabled or skipped test in {path}")
+
+
 def apply_implementation_output(target: Path, text: str) -> None:
     files = parse_implementation_output(text)
+    baseline = capture_test_baseline(target)
+    destinations: list[tuple[Path, str]] = []
     for relative_path, content in files.items():
         validate_output_text(content)
         destination = _safe_destination(target, relative_path)
+        relative = destination.relative_to(target.resolve(strict=True))
+        if relative in baseline:
+            if hashlib.sha256(content.encode("utf-8")).hexdigest() != baseline[relative]:
+                raise PolicyViolation(f"existing test file changed: {relative}")
+        elif _is_test_file(relative):
+            _validate_new_test(content, relative_path)
+        destinations.append((destination, content))
+    for destination, content in destinations:
         destination.parent.mkdir(parents=True, exist_ok=True)
         temporary = destination.with_name(destination.name + ".orchestrator-tmp")
         temporary.write_text(content, encoding="utf-8")
         os.replace(temporary, destination)
+    verify_test_baseline(target, baseline)
 
 
 @dataclass

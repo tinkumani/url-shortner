@@ -1,0 +1,157 @@
+package com.agentic.shortener;
+
+import java.time.Instant;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.UUID;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
+import org.springframework.web.bind.annotation.*;
+
+@RestController
+public class UrlShortenerController {
+    private final UrlShortenerService service;
+    private final boolean authRequired;
+    private final String standardKey;
+    private final String enterpriseKey;
+    public UrlShortenerController(UrlShortenerService service,
+            @Value("${shortener.require-api-key:false}") boolean authRequired,
+            @Value("${shortener.standard-api-key:}") String standardKey,
+            @Value("${shortener.enterprise-api-key:}") String enterpriseKey) {
+        this.service = service;
+        this.authRequired = authRequired;
+        this.standardKey = standardKey == null ? "" : standardKey.trim();
+        this.enterpriseKey = enterpriseKey == null ? "" : enterpriseKey.trim();
+        if (authRequired && this.standardKey.isEmpty() && this.enterpriseKey.isEmpty())
+            throw new IllegalStateException("required API-key authentication has no externally configured keys");
+    }
+    public record CreateRequest(String url, Long ttlSeconds, String customAlias) {}
+    public record BatchRequest(List<CreateRequest> items) {}
+
+    @PostMapping("/shorten")
+    public ResponseEntity<?> shorten(@RequestHeader(value = "X-API-Key", required = false) String supplied,
+            @RequestHeader(value = "X-Request-ID", required = false) String requestId,
+            @RequestBody CreateRequest request) {
+        String id = requestId(requestId);
+        ResponseEntity<?> auth = authorize(supplied);
+        if (auth != null) return authWithId(auth, id);
+        try {
+            UrlMapping result = service.create(request.url(), request.ttlSeconds(), request.customAlias());
+            return withId(ResponseEntity.status(HttpStatus.CREATED).body(created(result)), id);
+        } catch (IllegalArgumentException ex) {
+            return withId(ResponseEntity.badRequest().body(Map.of("error", ex.getMessage())), id);
+        }
+    }
+
+    @PostMapping("/shorten/batch")
+    public ResponseEntity<?> batch(@RequestHeader(value = "X-API-Key", required = false) String supplied,
+            @RequestHeader(value = "X-Request-ID", required = false) String requestId,
+            @RequestBody BatchRequest request) {
+        String id = requestId(requestId);
+        ResponseEntity<?> auth = authorize(supplied);
+        if (auth != null) return authWithId(auth, id);
+        if (request == null || request.items() == null || request.items().isEmpty() || request.items().size() > 50)
+            return withId(ResponseEntity.badRequest().body(Map.of("error", "items must contain 1 to 50 entries")), id);
+        List<Map<String, Object>> results = new ArrayList<>();
+        int succeeded = 0;
+        for (int i = 0; i < request.items().size(); i++) {
+            Map<String, Object> result = new LinkedHashMap<>();
+            result.put("index", i);
+            CreateRequest item = request.items().get(i);
+            try {
+                if (item == null) throw new IllegalArgumentException("item required");
+                result.putAll(created(service.create(item.url(), item.ttlSeconds(), item.customAlias())));
+                result.put("ok", true);
+                succeeded++;
+            } catch (IllegalArgumentException ex) {
+                result.put("ok", false);
+                result.put("error", ex.getMessage());
+            }
+            results.add(result);
+        }
+        return withId(ResponseEntity.ok(Map.of("results", results, "succeeded", succeeded,
+                "failed", results.size() - succeeded)), id);
+    }
+
+    @GetMapping("/{code:[A-Za-z0-9_-]+}")
+    public ResponseEntity<?> redirect(@PathVariable("code") String code,
+            @RequestHeader(value = "X-Request-ID", required = false) String requestId) {
+        String id = requestId(requestId);
+        var found = service.find(code);
+        if (found.isEmpty()) return withId(ResponseEntity.notFound().build(), id);
+        UrlMapping mapping = found.get();
+        if (mapping.getExpiresAt() != null && !mapping.getExpiresAt().isAfter(Instant.now()))
+            return withId(ResponseEntity.status(HttpStatus.GONE).body(Map.of("error", "expired")), id);
+        try { service.validate(mapping.getTargetUrl()); }
+        catch (IllegalArgumentException ex) {
+            return withId(ResponseEntity.status(HttpStatus.GONE).body(Map.of("error",
+                    ex.getMessage().equals("blocked_domain") ? "blocked_domain" : "destination rejected")), id);
+        }
+        service.recordClick(code);
+        return withId(ResponseEntity.status(HttpStatus.FOUND).header(HttpHeaders.LOCATION, mapping.getTargetUrl())
+                .header(HttpHeaders.CACHE_CONTROL, "no-store").build(), id);
+    }
+
+    @GetMapping("/stats/{code}")
+    public ResponseEntity<?> stats(@PathVariable("code") String code,
+            @RequestHeader(value = "X-API-Key", required = false) String supplied,
+            @RequestHeader(value = "X-Request-ID", required = false) String requestId) {
+        String id = requestId(requestId);
+        ResponseEntity<?> auth = authorize(supplied);
+        if (auth != null) return authWithId(auth, id);
+        return service.find(code).<ResponseEntity<?>>map(mapping ->
+                withId(ResponseEntity.ok(Map.of("code", mapping.getShortCode(), "clickCount", mapping.getClickCount())), id))
+                .orElseGet(() -> withId(ResponseEntity.notFound().build(), id));
+    }
+
+    @GetMapping("/health")
+    public ResponseEntity<Map<String, Object>> health(
+            @RequestParam(name = "analytics", defaultValue = "false") boolean analytics,
+            @RequestHeader(value = "X-Request-ID", required = false) String requestId) {
+        Map<String, Object> body = analytics
+                ? Map.of("status", "ok", "bufferedPending", service.pending(),
+                        "droppedEvents", service.dropped(), "failedFlushes", service.failed())
+                : Map.of("status", "ok");
+        return withId(ResponseEntity.ok(body), requestId(requestId));
+    }
+
+    private ResponseEntity<?> authorize(String supplied) {
+        if (supplied != null) {
+            if (supplied.isBlank() || (!supplied.equals(standardKey) && !supplied.equals(enterpriseKey)))
+                return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body(Map.of("error", "invalid API key"));
+        } else if (authRequired) {
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body(Map.of("error", "API key required"));
+        }
+        return null;
+    }
+
+    private String requestId(String supplied) {
+        if (supplied != null && supplied.matches("[A-Za-z0-9._~-]{1,128}")) return supplied;
+        return UUID.randomUUID().toString();
+    }
+
+    private <T> ResponseEntity<T> withId(ResponseEntity<T> response, String id) {
+        HttpHeaders headers = new HttpHeaders();
+        headers.putAll(response.getHeaders());
+        headers.set("X-Request-ID", id);
+        headers.set(HttpHeaders.CACHE_CONTROL, "no-store");
+        return new ResponseEntity<>(response.getBody(), headers, response.getStatusCode());
+    }
+
+    private ResponseEntity<?> authWithId(ResponseEntity<?> response, String id) {
+        return withId(response, id);
+    }
+
+    private Map<String, Object> created(UrlMapping mapping) {
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("code", mapping.getShortCode());
+        result.put("targetUrl", mapping.getTargetUrl());
+        result.put("createdAt", mapping.getCreatedAt());
+        result.put("expiresAt", mapping.getExpiresAt());
+        return result;
+    }
+}

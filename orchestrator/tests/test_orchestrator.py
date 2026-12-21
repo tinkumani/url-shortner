@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import io
 import os
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -15,9 +14,15 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-from orchestrator.agents import ReplayAgent
+from orchestrator.agents import LiveAgent, ReplayAgent
 from orchestrator.engine import HITLReply, Orchestrator
-from orchestrator.guardrails import PolicyViolation, validate_external_url
+from orchestrator.guardrails import (
+    PolicyViolation,
+    apply_implementation_output,
+    capture_test_baseline,
+    validate_external_url,
+    verify_test_baseline,
+)
 from orchestrator.main import build_parser, main
 from orchestrator.state import NODE_DEPENDENCIES, PARALLEL_NODES, NodeStatus, RunState
 
@@ -144,16 +149,18 @@ class OrchestratorTests(unittest.TestCase):
         fixture_path = PROJECT_DIR / "replay_artifacts_brownfield.json"
         fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
         expected = json.loads(fixture["implementation"])["files"]
-        original_target = PROJECT_DIR.parent / "target_service"
+        greenfield = json.loads(FIXTURE.read_text(encoding="utf-8"))
+        original_files = json.loads(greenfield["implementation"])["files"]
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             target = root / "target_service"
             target.mkdir()
-            for name in expected:
+            for name, content in original_files.items():
                 destination = target / name
                 destination.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(original_target / name, destination)
+                destination.write_text(content, encoding="utf-8")
             original_app = (target / "app.py").read_text(encoding="utf-8")
+            original_tests = (target / "tests/test_shortener.py").read_bytes()
             state = RunState(
                 run_dir=root / "run",
                 target=target,
@@ -172,6 +179,29 @@ class OrchestratorTests(unittest.TestCase):
                 Orchestrator(state, ReplayAgent(fixture_path, state.correlation_id), ScriptedHITL(on_respond=approve)).run()
             for name, content in expected.items():
                 self.assertEqual((target / name).read_text(encoding="utf-8"), content)
+            self.assertEqual((target / "tests/test_shortener.py").read_bytes(), original_tests)
+
+    def test_brownfield_replay_rolls_back_if_current_enterprise_tests_fail(self) -> None:
+        fixture_path = PROJECT_DIR / "replay_artifacts_brownfield.json"
+        original_target = PROJECT_DIR.parent / "target_service"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            state = self.make_state(root)
+            for name in ("app.py", "README.md", "tests/test_shortener.py"):
+                destination = state.target / name
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                destination.write_bytes((original_target / name).read_bytes())
+            original_app = (state.target / "app.py").read_bytes()
+            original_tests = (state.target / "tests/test_shortener.py").read_bytes()
+            with redirect_stderr(io.StringIO()), self.assertRaisesRegex(
+                PolicyViolation, "Target tests failed"
+            ):
+                Orchestrator(
+                    state, ReplayAgent(fixture_path, state.correlation_id), ScriptedHITL()
+                ).run()
+            self.assertEqual((state.target / "app.py").read_bytes(), original_app)
+            self.assertEqual((state.target / "tests/test_shortener.py").read_bytes(), original_tests)
+            self.assertFalse((state.target / "tests/test_brownfield.py").exists())
 
     def make_state(self, root: Path, *, requirement: str = "test requirement") -> RunState:
         target = root / "target_service"
@@ -187,6 +217,7 @@ class OrchestratorTests(unittest.TestCase):
 
     def test_graph_barrier_and_offline_replay_are_deterministic(self) -> None:
         self.assertEqual(NODE_DEPENDENCIES["architecture"], ("requirements",))
+        self.assertEqual(NODE_DEPENDENCIES["testing"], ("implementation",))
         self.assertEqual(NODE_DEPENDENCIES["release_readiness"], PARALLEL_NODES)
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -296,6 +327,13 @@ class OrchestratorTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             state = self.make_state(Path(temporary))
             agent = FakeAgent()
+            tests = state.target / "tests"
+            tests.mkdir()
+            (tests / "test_baseline.py").write_text(
+                "import unittest\nclass Baseline(unittest.TestCase):\n"
+                "    def test_existing(self): self.assertTrue(True)\n",
+                encoding="utf-8",
+            )
             release_prompts = 0
 
             def edit_testing(node: str, artifact: Path, text: str, call: int) -> HITLReply | None:
@@ -409,6 +447,134 @@ class OrchestratorTests(unittest.TestCase):
         ):
             with self.subTest(value=value), self.assertRaises(PolicyViolation):
                 validate_external_url(value)
+
+    def test_test_files_are_immutable_and_disabled_new_tests_are_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            target = Path(temporary)
+            tests = target / "tests"
+            tests.mkdir()
+            existing = tests / "test_existing.py"
+            original = "import unittest\nclass Existing(unittest.TestCase):\n    def test_one(self): pass\n"
+            existing.write_text(original, encoding="utf-8")
+            baseline = capture_test_baseline(target)
+            for replacement in ("", "import unittest\n@unittest.skip('no')\nclass Existing: pass\n"):
+                with self.subTest(replacement=replacement), self.assertRaises(PolicyViolation):
+                    apply_implementation_output(
+                        target, json.dumps({"files": {"tests/test_existing.py": replacement}})
+                    )
+                self.assertEqual(existing.read_text(encoding="utf-8"), original)
+            with self.assertRaisesRegex(PolicyViolation, "disabled or skipped"):
+                apply_implementation_output(
+                    target, json.dumps({"files": {"tests/test_new.py": "@unittest.skip('no')\nclass T: pass\n"}})
+                )
+            with self.assertRaisesRegex(PolicyViolation, "disabled or skipped"):
+                apply_implementation_output(target, json.dumps({"files": {
+                    "tests/test_alias.py": "from unittest import skip as ignore\n@ignore('no')\nclass T: pass\n",
+                }}))
+            existing.unlink()
+            with self.assertRaisesRegex(PolicyViolation, "changed or deleted"):
+                verify_test_baseline(target, baseline)
+            java = target / "src/test/java/ExistingTest.java"
+            java.parent.mkdir(parents=True)
+            java.write_text("class ExistingTest {}\n", encoding="utf-8")
+            java_baseline = capture_test_baseline(target)
+            java.write_text("class ExistingTest { void removed() {} }\n", encoding="utf-8")
+            with self.assertRaisesRegex(PolicyViolation, "changed or deleted"):
+                verify_test_baseline(target, java_baseline)
+            with self.assertRaisesRegex(PolicyViolation, "disabled or skipped"):
+                apply_implementation_output(target, json.dumps({"files": {
+                    "src/test/java/NewTest.java": "@org.junit.Ignore\nclass NewTest {}\n",
+                }}))
+            (target / "linked-directory").symlink_to(tests, target_is_directory=True)
+            with self.assertRaisesRegex(PolicyViolation, "symlink directory"):
+                capture_test_baseline(target)
+
+    def test_test_gate_rejects_empty_failed_and_timed_out_suites(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            state = self.make_state(Path(temporary))
+            tests = state.target / "tests"
+            tests.mkdir()
+            orchestrator = Orchestrator(state, FakeAgent(), ScriptedHITL())
+            with self.assertRaisesRegex(PolicyViolation, "Zero tests discovered"):
+                orchestrator._run_target_tests()
+            (tests / "test_failure.py").write_text(
+                "import unittest\nclass Failure(unittest.TestCase):\n"
+                "    def test_failure(self): self.fail('expected failure')\n",
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(PolicyViolation, "expected failure"):
+                orchestrator._run_target_tests()
+            with patch("orchestrator.engine.subprocess.run", side_effect=subprocess.TimeoutExpired("tests", 120)):
+                with self.assertRaisesRegex(PolicyViolation, "timed out"):
+                    orchestrator._run_target_tests()
+
+    def test_replay_and_live_outputs_share_integrity_gate_and_rollback(self) -> None:
+        for mode in ("replay", "live"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temporary:
+                state = self.make_state(Path(temporary))
+                state.mode = mode
+                tests = state.target / "tests"
+                tests.mkdir()
+                existing = tests / "test_existing.py"
+                original = "import unittest\nclass Existing(unittest.TestCase):\n    def test_one(self): pass\n"
+                existing.write_text(original, encoding="utf-8")
+                malicious = json.dumps({"files": {"tests/test_existing.py": ""}})
+                fixture = Path(temporary) / "fixture.json"
+                fixture.write_text(json.dumps({
+                    node: malicious if node == "implementation" else f"# {node}\n"
+                    for node in NODE_DEPENDENCIES
+                }), encoding="utf-8")
+                agent = (ReplayAgent(fixture, state.correlation_id) if mode == "replay"
+                         else LiveAgent("copilot", state.correlation_id))
+                def live_output(prompt: str) -> str:
+                    return malicious if "Workflow stage: implementation\n" in prompt else "# artifact\n"
+                with (
+                    patch.object(LiveAgent, "_call_copilot", side_effect=live_output),
+                    redirect_stderr(io.StringIO()),
+                    self.assertRaises(PolicyViolation),
+                ):
+                    Orchestrator(state, agent, ScriptedHITL()).run()
+                self.assertEqual(existing.read_text(encoding="utf-8"), original)
+                self.assertTrue(state.safe_stop)
+
+    def test_test_runner_deletion_triggers_rollback(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            state = self.make_state(Path(temporary))
+            tests = state.target / "tests"
+            tests.mkdir()
+            existing = tests / "test_existing.py"
+            original = "import unittest\nclass Existing(unittest.TestCase):\n    def test_one(self): pass\n"
+            existing.write_text(original, encoding="utf-8")
+            with (
+                patch.object(Orchestrator, "_run_target_tests", side_effect=existing.unlink),
+                redirect_stderr(io.StringIO()),
+                self.assertRaisesRegex(PolicyViolation, "changed or deleted"),
+            ):
+                Orchestrator(state, FakeAgent(), ScriptedHITL()).run()
+            self.assertEqual(existing.read_text(encoding="utf-8"), original)
+            self.assertTrue(state.safe_stop)
+
+    def test_testing_runs_after_implementation_applies_files(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            state = self.make_state(Path(temporary))
+            source = (
+                "import unittest\nfrom pathlib import Path\n"
+                "class Check(unittest.TestCase):\n"
+                "    def test_generated(self): self.assertEqual(Path('generated.txt').read_text(), 'ready')\n"
+            )
+            agent = FakeAgent({"implementation": json.dumps({"files": {
+                "generated.txt": "ready", "tests/test_generated.py": source,
+            }})})
+            with redirect_stderr(io.StringIO()):
+                Orchestrator(state, agent, ScriptedHITL()).run()
+            records = [json.loads(line) for line in (state.run_dir / "audit_trace.jsonl").read_text().splitlines()]
+            implementation_done = next(i for i, record in enumerate(records)
+                if record["event"] == "node_transition" and record.get("node") == "implementation"
+                and record.get("to_status") == "succeeded")
+            testing_started = next(i for i, record in enumerate(records)
+                if record["event"] == "node_transition" and record.get("node") == "testing"
+                and record.get("to_status") == "running")
+            self.assertLess(implementation_done, testing_started)
 
 
 if __name__ == "__main__":
