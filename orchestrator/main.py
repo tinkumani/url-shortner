@@ -30,7 +30,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="Directory for node artifacts, audit_trace.jsonl, and metrics.json.",
     )
     parser.add_argument(
-        "--replay-artifacts",
+        "--replay-artifacts", "--fixture",
+        dest="replay_artifacts",
         type=Path,
         default=Path(__file__).with_name("replay_artifacts.json"),
     )

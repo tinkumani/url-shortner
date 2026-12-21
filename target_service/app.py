@@ -15,6 +15,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from collections import Counter
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -22,15 +23,19 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Iterator
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 
 LOG = logging.getLogger("url_shortener")
 CODE_PATTERN = re.compile(r"^[A-Za-z0-9_-]{3,32}$")
 MAX_BODY_BYTES = 16_384
+MAX_BATCH_BODY_BYTES = 1_000_000
+MAX_BATCH_ITEMS = 50
 MAX_URL_LENGTH = 2_048
 MAX_TTL_SECONDS = 365 * 24 * 60 * 60
-ANALYTICS_QUEUE_SIZE = 10_000
+ANALYTICS_QUEUE_SIZE = 1_000
+ANALYTICS_BATCH_SIZE = 10
+ANALYTICS_FLUSH_INTERVAL = 1.0
 CACHE_SIZE = 10_000
 RECENT_CLICKS = 10
 
@@ -45,7 +50,7 @@ class JSONLogFormatter(logging.Formatter):
             "event": getattr(record, "event_name", record.getMessage()),
             "level": record.levelname.lower(),
         }
-        for field in ("client", "code", "error_type", "dropped_clicks"):
+        for field in ("client", "code", "error_type", "dropped_events", "batch_size"):
             if hasattr(record, field):
                 payload[field] = getattr(record, field)
         if record.exc_info:
@@ -120,6 +125,11 @@ class ShortURL:
         return expiry <= (now or utc_now())
 
 
+@dataclass
+class FlushRequest:
+    completed: threading.Event
+
+
 class TokenBucket:
     """Thread-safe per-client token bucket with bounded client state."""
 
@@ -180,12 +190,15 @@ class ShortenerService:
         self.cache_size = cache_size
         self._cache: dict[str, ShortURL] = {}
         self._cache_lock = threading.Lock()
-        self._analytics: queue.Queue[tuple[str, str, str] | None] = queue.Queue(
+        self._analytics: queue.Queue[tuple[str, str, str] | FlushRequest | None] = queue.Queue(
             maxsize=analytics_queue_size
         )
         self._closed = False
-        self.dropped_clicks = 0
-        self._dropped_lock = threading.Lock()
+        self.dropped_events = 0
+        self.failed_flushes = 0
+        self.buffered_pending = 0
+        self._analytics_lock = threading.Lock()
+        self._lifecycle_lock = threading.Lock()
         self.limiter = TokenBucket(rate, burst, max_clients)
         self._initialize_database()
         self._worker = threading.Thread(
@@ -242,7 +255,7 @@ class ShortenerService:
             click_count=row["click_count"],
         )
 
-    def create(self, target_url: str, alias: str | None, ttl_seconds: int | None) -> ShortURL:
+    def _prepare_record(self, target_url: str, alias: str | None, ttl_seconds: int | None) -> ShortURL:
         safe_url = validate_target_url(target_url)
         if alias is not None and (
             not isinstance(alias, str) or not CODE_PATTERN.fullmatch(alias)
@@ -257,19 +270,70 @@ class ShortenerService:
         code = alias or secrets.token_urlsafe(6).replace("-", "_")[:10]
         created = utc_now()
         expires = timestamp(created + timedelta(seconds=ttl_seconds)) if ttl_seconds else None
-        record = ShortURL(code, safe_url, timestamp(created), expires, 0)
+        return ShortURL(code, safe_url, timestamp(created), expires, 0)
+
+    @staticmethod
+    def _insert_record(connection: sqlite3.Connection, record: ShortURL) -> None:
+        connection.execute(
+            """INSERT INTO short_urls
+               (code, target_url, created_at, expires_at, click_count)
+               VALUES (?, ?, ?, ?, 0)""",
+            (record.code, record.target_url, record.created_at, record.expires_at),
+        )
+
+    def create(self, target_url: str, alias: str | None, ttl_seconds: int | None) -> ShortURL:
+        record = self._prepare_record(target_url, alias, ttl_seconds)
         try:
             with self._connection() as connection:
-                connection.execute(
-                    """INSERT INTO short_urls
-                       (code, target_url, created_at, expires_at, click_count)
-                       VALUES (?, ?, ?, ?, 0)""",
-                    (record.code, record.target_url, record.created_at, record.expires_at),
-                )
+                self._insert_record(connection, record)
         except sqlite3.IntegrityError as exc:
             raise RequestError(409, "alias already exists") from exc
         self._cache_put(record)
         return record
+
+    def create_batch(self, items: object) -> dict[str, object]:
+        if not isinstance(items, list) or not 1 <= len(items) <= MAX_BATCH_ITEMS:
+            raise RequestError(400, "items must be an array containing 1-50 entries")
+        results: list[dict[str, object]] = [{} for _ in items]
+        prepared: list[tuple[int, ShortURL]] = []
+        created: list[ShortURL] = []
+        for index, item in enumerate(items):
+            target = item.get("url") if isinstance(item, dict) else None
+            try:
+                if not isinstance(item, dict):
+                    raise RequestError(400, "item must be an object")
+                record = self._prepare_record(
+                    target, item.get("custom_alias"), item.get("ttl_seconds")
+                )
+                prepared.append((index, record))
+            except RequestError as exc:
+                results[index] = {
+                    "index": index, "ok": False, "target_url": target, "error": str(exc)
+                }
+        with self._connection() as connection:
+            for index, record in prepared:
+                try:
+                    self._insert_record(connection, record)
+                except sqlite3.IntegrityError:
+                    results[index] = {
+                        "index": index,
+                        "ok": False,
+                        "target_url": record.target_url,
+                        "error": "alias already exists",
+                    }
+                    continue
+                created.append(record)
+                results[index] = {
+                    "index": index,
+                    "ok": True,
+                    "code": record.code,
+                    "target_url": record.target_url,
+                    "created_at": record.created_at,
+                    "expires_at": record.expires_at,
+                }
+        for record in created:
+            self._cache_put(record)
+        return {"results": results, "succeeded": len(created), "failed": len(items) - len(created)}
 
     def _cache_put(self, record: ShortURL) -> None:
         with self._cache_lock:
@@ -295,60 +359,92 @@ class ShortenerService:
         return record
 
     def record_click_nonblocking(self, code: str, correlation_id: str) -> None:
-        if self._closed:
-            return
-        try:
-            self._analytics.put_nowait((code, timestamp(utc_now()), correlation_id))
-        except queue.Full:
-            with self._dropped_lock:
-                self.dropped_clicks += 1
-                dropped = self.dropped_clicks
+        dropped = None
+        with self._analytics_lock:
+            if self._closed:
+                return
+            try:
+                self._analytics.put_nowait((code, timestamp(utc_now()), correlation_id))
+                self.buffered_pending += 1
+            except queue.Full:
+                self.dropped_events += 1
+                dropped = self.dropped_events
+        if dropped is not None:
             LOG.warning(
-                "analytics_queue_full",
+                "analytics_buffer_overflow",
                 extra={
                     "correlation_id": correlation_id,
-                    "event_name": "analytics_queue_full",
-                    "dropped_clicks": dropped,
+                    "event_name": "analytics_buffer_overflow",
+                    "dropped_events": dropped,
                 },
             )
 
-    def _analytics_worker(self) -> None:
-        while True:
-            item = self._analytics.get()
-            try:
-                if item is None:
-                    return
-                code, clicked_at, correlation_id = item
-                with self._connection() as connection:
-                    connection.execute(
-                        "INSERT INTO click_events(code, clicked_at) VALUES (?, ?)",
-                        (code, clicked_at),
-                    )
-                    connection.execute(
-                        "UPDATE short_urls SET click_count = click_count + 1 WHERE code = ?",
-                        (code,),
-                    )
-                with self._cache_lock:
+    def _flush_batch(self, batch: list[tuple[str, str, str]]) -> None:
+        if not batch:
+            return
+        try:
+            counts = Counter(code for code, _, _ in batch)
+            with self._connection() as connection:
+                connection.executemany(
+                    "INSERT INTO click_events(code, clicked_at) VALUES (?, ?)",
+                    [(code, clicked_at) for code, clicked_at, _ in batch],
+                )
+                connection.executemany(
+                    "UPDATE short_urls SET click_count = click_count + ? WHERE code = ?",
+                    [(count, code) for code, count in counts.items()],
+                )
+            with self._cache_lock:
+                for code, count in counts.items():
                     cached = self._cache.get(code)
                     if cached is not None:
                         self._cache[code] = ShortURL(
-                            cached.code,
-                            cached.target_url,
-                            cached.created_at,
-                            cached.expires_at,
-                            cached.click_count + 1,
+                            cached.code, cached.target_url, cached.created_at,
+                            cached.expires_at, cached.click_count + count,
                         )
-            except Exception:
-                LOG.exception(
-                    "analytics_persistence_failed",
-                    extra={
-                        "correlation_id": correlation_id if item else "system",
-                        "event_name": "analytics_persistence_failed",
-                        "code": code if item else "",
-                    },
-                )
-            finally:
+        except sqlite3.Error:
+            with self._analytics_lock:
+                self.failed_flushes += 1
+            LOG.exception(
+                "analytics_flush_failed",
+                extra={
+                    "correlation_id": batch[0][2],
+                    "event_name": "analytics_flush_failed",
+                    "batch_size": len(batch),
+                },
+            )
+        finally:
+            with self._analytics_lock:
+                self.buffered_pending -= len(batch)
+            for _ in batch:
                 self._analytics.task_done()
+
+    def _analytics_worker(self) -> None:
+        batch: list[tuple[str, str, str]] = []
+        deadline = 0.0
+        while True:
+            try:
+                timeout = max(0.0, deadline - time.monotonic()) if batch else None
+                item = self._analytics.get(timeout=timeout)
+            except queue.Empty:
+                self._flush_batch(batch)
+                batch = []
+                continue
+            if item is None:
+                self._flush_batch(batch)
+                self._analytics.task_done()
+                return
+            if isinstance(item, FlushRequest):
+                self._flush_batch(batch)
+                batch = []
+                self._analytics.task_done()
+                item.completed.set()
+                continue
+            if not batch:
+                deadline = time.monotonic() + ANALYTICS_FLUSH_INTERVAL
+            batch.append(item)
+            if len(batch) >= ANALYTICS_BATCH_SIZE:
+                self._flush_batch(batch)
+                batch = []
 
     def stats(self, code: str) -> dict[str, object] | None:
         record = self.get(code)
@@ -372,24 +468,41 @@ class ShortenerService:
         }
 
     def wait_for_analytics(self, timeout: float = 5.0) -> bool:
+        return self.flush(timeout)
+
+    def flush(self, timeout: float = 5.0) -> bool:
         deadline = time.monotonic() + timeout
-        while self._analytics.unfinished_tasks and time.monotonic() < deadline:
-            time.sleep(0.005)
-        return self._analytics.unfinished_tasks == 0
+        with self._lifecycle_lock:
+            with self._analytics_lock:
+                if self._closed:
+                    return self.buffered_pending == 0
+                failures = self.failed_flushes
+            request = FlushRequest(threading.Event())
+            try:
+                self._analytics.put(request, timeout=max(0.0, deadline - time.monotonic()))
+            except queue.Full:
+                return False
+            if not request.completed.wait(max(0.0, deadline - time.monotonic())):
+                return False
+            with self._analytics_lock:
+                return self.failed_flushes == failures
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        self._analytics.join()
-        self._analytics.put(None)
-        self._analytics.join()
-        self._worker.join(timeout=5.0)
+        with self._lifecycle_lock:
+            with self._analytics_lock:
+                if self._closed:
+                    return
+                self._closed = True
+            self._analytics.put(None)
+            self._worker.join(timeout=10.0)
+            if self._worker.is_alive():
+                raise TimeoutError("analytics worker did not stop")
 
 
 class ShortenerHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    request_queue_size = 128
 
     def __init__(self, address: tuple[str, int], service: ShortenerService) -> None:
         self.service = service
@@ -434,13 +547,13 @@ class ShortenerHandler(BaseHTTPRequestHandler):
         self._json(HTTPStatus.TOO_MANY_REQUESTS, {"error": "rate limit exceeded"})
         return True
 
-    def _read_json(self) -> dict[str, object]:
+    def _read_json(self, max_body_bytes: int = MAX_BODY_BYTES) -> dict[str, object]:
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError as exc:
             raise RequestError(400, "invalid Content-Length") from exc
-        if length <= 0 or length > MAX_BODY_BYTES:
-            raise RequestError(413 if length > MAX_BODY_BYTES else 400, "invalid request body size")
+        if length <= 0 or length > max_body_bytes:
+            raise RequestError(413 if length > max_body_bytes else 400, "invalid request body size")
         if self.headers.get("Transfer-Encoding"):
             raise RequestError(400, "transfer encoding is not supported")
         try:
@@ -456,7 +569,15 @@ class ShortenerHandler(BaseHTTPRequestHandler):
             return
         path = unquote(urlsplit(self.path).path)
         if path == "/health":
-            self._json(HTTPStatus.OK, {"status": "ok"})
+            payload: dict[str, object] = {"status": "ok"}
+            if parse_qs(urlsplit(self.path).query).get("analytics") == ["1"]:
+                with self.server.service._analytics_lock:
+                    payload.update(
+                        buffered_pending=self.server.service.buffered_pending,
+                        dropped_events=self.server.service.dropped_events,
+                        failed_flushes=self.server.service.failed_flushes,
+                    )
+            self._json(HTTPStatus.OK, payload)
             return
         if path.startswith("/stats/"):
             code = path.removeprefix("/stats/")
@@ -503,10 +624,16 @@ class ShortenerHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:
         if self._limited():
             return
-        if urlsplit(self.path).path != "/shorten":
+        path = urlsplit(self.path).path
+        if path not in {"/shorten", "/shorten/batch"}:
             self._json(HTTPStatus.NOT_FOUND, {"error": "route not found"})
             return
         try:
+            if path == "/shorten/batch":
+                payload = self._read_json(MAX_BATCH_BODY_BYTES)
+                result = self.server.service.create_batch(payload.get("items"))
+                self._json(HTTPStatus.OK, result)
+                return
             payload = self._read_json()
             target = payload.get("url")
             alias = payload.get("alias")

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import io
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -17,7 +18,7 @@ from unittest.mock import patch
 from orchestrator.agents import ReplayAgent
 from orchestrator.engine import HITLReply, Orchestrator
 from orchestrator.guardrails import PolicyViolation, validate_external_url
-from orchestrator.main import main
+from orchestrator.main import build_parser, main
 from orchestrator.state import NODE_DEPENDENCIES, PARALLEL_NODES, NodeStatus, RunState
 
 
@@ -73,6 +74,50 @@ class FakeAgent:
 
 
 class OrchestratorTests(unittest.TestCase):
+    def test_fixture_option_alias(self) -> None:
+        parser = build_parser()
+        self.assertEqual(
+            parser.parse_args(["--fixture", "example.json"]).replay_artifacts,
+            Path("example.json"),
+        )
+        self.assertEqual(
+            parser.parse_args(["--replay-artifacts", "example.json"]).replay_artifacts,
+            Path("example.json"),
+        )
+
+    def test_brownfield_replay_applies_only_after_architecture_approval(self) -> None:
+        fixture_path = PROJECT_DIR / "replay_artifacts_brownfield.json"
+        fixture = json.loads(fixture_path.read_text(encoding="utf-8"))
+        expected = json.loads(fixture["implementation"])["files"]
+        original_target = PROJECT_DIR.parent / "target_service"
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            target = root / "target_service"
+            target.mkdir()
+            for name in expected:
+                destination = target / name
+                destination.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(original_target / name, destination)
+            original_app = (target / "app.py").read_text(encoding="utf-8")
+            state = RunState(
+                run_dir=root / "run",
+                target=target,
+                mode="replay",
+                requirement_text="brownfield",
+                correlation_id="test-correlation",
+                run_id="test-run",
+            )
+
+            def approve(node: str, artifact: Path, text: str, call: int) -> HITLReply:
+                if node == "architecture":
+                    self.assertEqual((target / "app.py").read_text(encoding="utf-8"), original_app)
+                return HITLReply("y")
+
+            with redirect_stderr(io.StringIO()):
+                Orchestrator(state, ReplayAgent(fixture_path, state.correlation_id), ScriptedHITL(on_respond=approve)).run()
+            for name, content in expected.items():
+                self.assertEqual((target / name).read_text(encoding="utf-8"), content)
+
     def make_state(self, root: Path, *, requirement: str = "test requirement") -> RunState:
         target = root / "target_service"
         target.mkdir(parents=True, exist_ok=True)

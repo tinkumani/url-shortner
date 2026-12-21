@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import socket
+import sqlite3
 import tempfile
 import threading
 import time
@@ -203,6 +204,198 @@ class ShortenerIntegrationTests(unittest.TestCase):
         )
         self.assertIn(status, (400, 413))
         self.assertEqual(self.request("/no/such/route")[0], 404)
+
+    def test_batch_partial_success_preserves_order_and_single_contract(self) -> None:
+        items = [
+            {"url": public_url("/first"), "custom_alias": "batch1", "ttl_seconds": 60},
+            {"url": "https" + "://127.0.0.1/"},
+            {"url": public_url("/duplicate"), "custom_alias": "batch1"},
+            {"url": public_url("/second"), "custom_alias": "batch2"},
+            {"url": "file" + ":/tmp/test"},
+            {"url": public_url(), "ttl_seconds": True},
+            "not an object",
+        ]
+        resolver = socket.getaddrinfo
+
+        def selective_dns(host: str, port: int, *args: object, **kwargs: object) -> list[tuple]:
+            if host == "example.invalid":
+                return public_dns(host, port, **kwargs)
+            return resolver(host, port, *args, **kwargs)
+
+        with (
+            patch("app.validate_target_url", wraps=validate_target_url),
+            patch("app.socket.getaddrinfo", side_effect=selective_dns),
+        ):
+            status, _, body = self.request(
+                "/shorten/batch", method="POST", payload={"items": items}
+            )
+        self.assertEqual(status, 200)
+        payload = json.loads(body)
+        self.assertEqual((payload["succeeded"], payload["failed"]), (2, 5))
+        results = payload["results"]
+        self.assertEqual([result["index"] for result in results], list(range(len(items))))
+        self.assertEqual([result["ok"] for result in results], [True, False, False, True, False, False, False])
+        self.assertEqual(results[0]["code"], "batch1")
+        self.assertEqual(results[3]["code"], "batch2")
+        self.assertEqual(results[2]["error"], "alias already exists")
+        self.assertEqual(self.request("/batch1")[0], 302)
+        self.assertEqual(self.request("/batch2")[0], 302)
+        self.assertEqual(self.request("/shorten", method="POST", payload={"url": public_url(), "alias": "batch1"})[0], 409)
+
+    def test_batch_limits_and_health_metrics(self) -> None:
+        for items in ([], [None] * 51, "bad", None):
+            with self.subTest(items=items):
+                self.assertEqual(
+                    self.request("/shorten/batch", method="POST", payload={"items": items})[0],
+                    400,
+                )
+        status, _, body = self.request(
+            "/shorten/batch",
+            method="POST",
+            payload={"items": [{"url": public_url(str(i))} for i in range(50)]},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["succeeded"], 50)
+        status, _, body = self.request(
+            "/shorten/batch",
+            method="POST",
+            payload={"items": [{"url": public_url("/" + "x" * 1900)} for _ in range(50)]},
+        )
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(body)["succeeded"], 50)
+        status, _, body = self.request("/health?analytics=1")
+        self.assertEqual(status, 200)
+        self.assertEqual(
+            set(json.loads(body)),
+            {"status", "buffered_pending", "dropped_events", "failed_flushes"},
+        )
+        self.assertEqual(json.loads(self.request("/health")[2]), {"status": "ok"})
+
+    def test_batch_transaction_failure_does_not_report_success(self) -> None:
+        original = self.service._insert_record
+        calls = 0
+
+        def fail_second(connection: sqlite3.Connection, record: object) -> None:
+            nonlocal calls
+            calls += 1
+            if calls == 2:
+                raise sqlite3.OperationalError("injected failure")
+            original(connection, record)
+
+        with patch.object(self.service, "_insert_record", side_effect=fail_second):
+            status, _, _ = self.request(
+                "/shorten/batch",
+                method="POST",
+                payload={"items": [
+                    {"url": public_url("/one"), "custom_alias": "roll1"},
+                    {"url": public_url("/two"), "custom_alias": "roll2"},
+                ]},
+            )
+        self.assertEqual(status, 500)
+        self.assertIsNone(self.service.get("roll1"))
+        self.assertIsNone(self.service.get("roll2"))
+
+    def test_redirect_and_stats_do_not_wait_for_blocked_analytics(self) -> None:
+        self.service.create(public_url(), "buffered", None)
+        started = threading.Event()
+        release = threading.Event()
+        original = self.service._flush_batch
+
+        def slow_flush(batch: list[tuple[str, str, str]]) -> None:
+            if batch:
+                started.set()
+                if not release.wait(5):
+                    raise RuntimeError("test flush timed out")
+            original(batch)
+
+        try:
+            with patch.object(self.service, "_flush_batch", side_effect=slow_flush):
+                for _ in range(10):
+                    self.service.record_click_nonblocking("buffered", "test")
+                self.assertTrue(started.wait(3))
+                self.assertEqual(self.request("/buffered")[0], 302)
+                self.assertEqual(json.loads(self.request("/stats/buffered")[2])["click_count"], 0)
+                release.set()
+                self.assertTrue(self.service.flush())
+                self.assertEqual(json.loads(self.request("/stats/buffered")[2])["click_count"], 11)
+        finally:
+            release.set()
+
+
+class BufferedAnalyticsTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.service = ShortenerService(Path(self.temporary.name) / "analytics.sqlite3")
+        with patch("app.validate_target_url", side_effect=lambda value: value):
+            self.service.create(public_url(), "buffer1", None)
+
+    def tearDown(self) -> None:
+        self.service.close()
+        self.temporary.cleanup()
+
+    def test_batch_threshold_and_explicit_flush(self) -> None:
+        for _ in range(10):
+            self.service.record_click_nonblocking("buffer1", "test")
+        deadline = time.monotonic() + 3
+        while self.service.stats("buffer1")["click_count"] != 10 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(self.service.stats("buffer1")["click_count"], 10)
+        self.service.record_click_nonblocking("buffer1", "test")
+        self.assertTrue(self.service.flush())
+        self.assertEqual(self.service.stats("buffer1")["click_count"], 11)
+        self.assertEqual(self.service.buffered_pending, 0)
+
+    def test_periodic_flush_and_shutdown_flush(self) -> None:
+        self.service.record_click_nonblocking("buffer1", "test")
+        deadline = time.monotonic() + 3
+        while self.service.stats("buffer1")["click_count"] != 1 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertEqual(self.service.stats("buffer1")["click_count"], 1)
+        self.service.record_click_nonblocking("buffer1", "test")
+        self.service.close()
+        self.assertEqual(self.service.stats("buffer1")["click_count"], 2)
+
+    def test_failed_flush_is_counted_and_stats_remain_available(self) -> None:
+        self.service.record_click_nonblocking("buffer1", "test")
+        with (
+            patch.object(self.service, "_connect", side_effect=sqlite3.OperationalError("injected")),
+            self.assertLogs("url_shortener", level="ERROR") as logs,
+        ):
+            self.assertFalse(self.service.flush())
+        self.assertIn("analytics_flush_failed", logs.output[0])
+        self.assertEqual(self.service.failed_flushes, 1)
+        self.assertEqual(self.service.buffered_pending, 0)
+        self.assertEqual(self.service.stats("buffer1")["click_count"], 0)
+
+    def test_overflow_drops_without_blocking_redirect_producer(self) -> None:
+        self.service.close()
+        self.service = ShortenerService(
+            Path(self.temporary.name) / "analytics.sqlite3", analytics_queue_size=2
+        )
+        started = threading.Event()
+        release = threading.Event()
+        original = self.service._flush_batch
+
+        def slow_flush(batch: list[tuple[str, str, str]]) -> None:
+            started.set()
+            if not release.wait(5):
+                raise RuntimeError("test flush timed out")
+            original(batch)
+
+        try:
+            with patch.object(self.service, "_flush_batch", side_effect=slow_flush):
+                self.service.record_click_nonblocking("buffer1", "test")
+                self.assertTrue(started.wait(3))
+                self.service.record_click_nonblocking("buffer1", "test")
+                self.service.record_click_nonblocking("buffer1", "test")
+                with self.assertLogs("url_shortener", level="WARNING") as logs:
+                    self.service.record_click_nonblocking("buffer1", "test")
+                self.assertIn("analytics_buffer_overflow", logs.output[0])
+                self.assertEqual(self.service.dropped_events, 1)
+                release.set()
+                self.assertTrue(self.service.flush())
+        finally:
+            release.set()
 
 
 if __name__ == "__main__":

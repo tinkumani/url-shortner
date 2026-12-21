@@ -24,6 +24,13 @@ production network boundary and TLS-terminating reverse proxy.
   (3–32 letters, digits, underscore, or hyphen), and optional integer
   `ttl_seconds` (1 second through 365 days). It returns `201` with the code and
   creation/expiration timestamps. Duplicate aliases return `409`.
+- `POST /shorten/batch` accepts `{"items":[{"url":"...","custom_alias":"...",
+  "ttl_seconds":3600}]}` with 1–50 objects. Alias and TTL are optional. A
+  valid request returns `200` with ordered `results`, `succeeded`, and `failed`.
+  Each result has `index`, `ok`, and `target_url`; successes also have `code`,
+  `created_at`, and `expires_at`, while failures have `error`. Invalid entries
+  do not prevent valid siblings from being saved. Invalid envelopes return
+  `400`; storage failures return `500` and roll back the transaction.
 - `GET /{code}` redirects with `302 Found`. Missing codes return `404`;
   expired codes return `410`. Redirect destinations must use HTTP or HTTPS,
   must not contain credentials, and must resolve exclusively to globally
@@ -32,12 +39,33 @@ production network boundary and TLS-terminating reverse proxy.
 - `GET /stats/{code}` returns click count, creation/expiration timestamps, and
   up to ten most recent click timestamps.
 - `GET /health` returns a JSON health status.
+- `GET /health?analytics=1` additionally reports `buffered_pending`,
+  `dropped_events`, and `failed_flushes`.
 
 Requests are rate-limited by the connecting peer address; forwarded-IP headers
 are intentionally ignored. JSON request bodies are size-limited. Redirects use
 `Cache-Control: no-store`; click events are queued and written asynchronously.
-If the bounded analytics queue fills, the redirect still succeeds and the
-dropped-event counter is incremented.
+The bounded queue holds 1,000 pending entries. A background worker persists
+batches of up to ten events or flushes after one second; it flushes on orderly
+shutdown. Overflow drops new events and increments `dropped_events`. A failed
+SQLite flush drops that batch, logs the failure, and increments `failed_flushes`.
+Abrupt process termination can lose pending events. Statistics read committed
+data without forcing a flush, so they are eventually consistent; tests or
+service owners can call `service.flush()` to wait for queued work.
+
+Batch inputs use the same HTTP(S), public DNS, alias and TTL checks as single
+creation. DNS is checked again on redirects. Batch inserts share one SQLite
+transaction, while per-item validation and alias errors remain independent.
+Existing database tables are unchanged, so rollback can restore the old
+application files without a schema migration.
+
+For local latency evaluation, compare the old and new service under the same
+loopback HTTP workload, sampling cache-hit and forced-cache-miss redirects and
+analytics enqueue time separately. Run full 50-item batches with 20 concurrent
+clients, recording at least p95 and p99 and the sample count. Mock destination
+DNS only for a controlled prototype measurement and report this explicitly;
+real DNS, hardware, concurrent database activity, and network deployment can
+change the results.
 
 ## Tests
 
