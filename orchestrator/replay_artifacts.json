@@ -1,0 +1,8 @@
+{
+  "requirements": "# Requirements\n\nReview the target service, preserve existing behavior, address identified issues, verify relevant tests, and prepare evidence for release readiness.",
+  "architecture": "# Architecture\n\nInspect the service structure and define a minimal implementation, testing, documentation, and release validation approach that preserves current behavior.",
+  "implementation": "{\"files\": {}, \"summary\": \"No implementation changes were required by the recorded replay.\"}",
+  "testing": "# Testing Results\n\nReplay execution is deterministic. Run the existing project test suite and record the result before release.",
+  "documentation": "# Documentation\n\nDocument the service behavior, operational configuration, and API contract changes supported by the implementation.",
+  "release_readiness": "# Release Readiness\n\n- Architecture reviewed and approved\n- Implementation, testing, and documentation stages completed\n- Target changes validated and rollback snapshot available\n- Audit trace and run metrics generated"
+}

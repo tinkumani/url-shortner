@@ -1,0 +1,464 @@
+"""Dependency scheduler, gates, retries, HITL, and replanning. Requirements: REQ-01 through REQ-05."""
+
+from __future__ import annotations
+
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Protocol
+
+from agents import Agent
+from guardrails import (
+    PolicyViolation,
+    TargetSnapshot,
+    apply_implementation_output,
+    validate_output_text,
+    parse_implementation_output,
+)
+from state import (
+    NODE_DEPENDENCIES,
+    NODE_ORDER,
+    PARALLEL_NODES,
+    NodeStatus,
+    RunState,
+)
+
+
+@dataclass(frozen=True)
+class HITLReply:
+    decision: str
+    edited_text: str | None = None
+
+
+class HITLProvider(Protocol):
+    def respond(self, node: str, artifact: Path, current_text: str) -> HITLReply: ...
+
+
+class ConsoleHITL:
+    """Interactive `y`/`n`/`edit` approval, with dot-terminated multiline edits."""
+
+    def respond(self, node: str, artifact: Path, current_text: str) -> HITLReply:
+        del current_text
+        print(f"\nHuman approval required for {node}: {artifact}")
+        while True:
+            decision = input("Approve? [y/n/edit] ").strip().lower()
+            if decision in {"y", "n"}:
+                return HITLReply(decision)
+            if decision == "edit":
+                print("Enter replacement artifact text; finish with a line containing only '.'.")
+                lines: list[str] = []
+                while True:
+                    line = input()
+                    if line == ".":
+                        break
+                    lines.append(line)
+                return HITLReply("edit", "\n".join(lines) + "\n")
+            print("Enter y, n, or edit.")
+
+
+@dataclass(frozen=True)
+class NodeSpec:
+    name: str
+    dependencies: tuple[str, ...]
+
+    def entry_gate(self, state: RunState) -> None:
+        if state.safe_stop:
+            raise PolicyViolation("run is in safe-stop")
+        incomplete = [
+            dependency
+            for dependency in self.dependencies
+            if state.nodes[dependency].status != NodeStatus.SUCCEEDED
+        ]
+        if incomplete:
+            raise PolicyViolation(
+                f"{self.name} entry gate blocked by dependencies: {', '.join(incomplete)}"
+            )
+
+    def exit_gate(self, output: str) -> None:
+        if not output.strip():
+            raise PolicyViolation(f"{self.name} output cannot be empty")
+        validate_output_text(output)
+        if self.name == "implementation":
+            parse_implementation_output(output)
+
+
+class Orchestrator:
+    """Execute the fixed DAG and recover the target on any terminal failure."""
+
+    max_retries = 3
+
+    def __init__(
+        self,
+        state: RunState,
+        agent: Agent,
+        hitl: HITLProvider | None = None,
+        *,
+        requirements_ambiguous: bool = False,
+    ) -> None:
+        self.state = state
+        self.agent = agent
+        self.hitl = hitl or ConsoleHITL()
+        self.requirements_ambiguous = requirements_ambiguous
+        self.specs = {
+            name: NodeSpec(name, dependencies)
+            for name, dependencies in NODE_DEPENDENCIES.items()
+        }
+        self._approved_hashes: dict[str, str] = {}
+
+    def run(self) -> None:
+        snapshot: TargetSnapshot | None = None
+        restored = False
+        completed = False
+        try:
+            snapshot = TargetSnapshot.create(
+                self.state.target, self.state.correlation_id
+            )
+            self.state.telemetry.audit(
+                "run_started",
+                actor="orchestrator",
+                mode=self.state.mode,
+                target=str(self.state.target),
+            )
+            self._schedule()
+            completed = True
+            self.state.telemetry.audit("run_succeeded", actor="orchestrator")
+        except Exception as exc:
+            self.state.safe_stop = True
+            safe_stop_started = time.monotonic()
+            self.state.telemetry.audit(
+                "safe_stop",
+                actor="orchestrator",
+                error_type=type(exc).__name__,
+            )
+            if snapshot is not None:
+                self.state.telemetry.rollback()
+                self.state.telemetry.audit("rollback_started", actor="orchestrator")
+                try:
+                    snapshot.rollback()
+                    restored = True
+                    self.state.telemetry.audit("rollback_succeeded", actor="orchestrator")
+                    recovered_at = time.monotonic()
+                    failure_times = [
+                        node.first_failure_at
+                        for node in self.state.nodes.values()
+                        if node.first_failure_at is not None
+                    ]
+                    if failure_times:
+                        for failure_time in failure_times:
+                            self.state.telemetry.recovery(recovered_at - failure_time)
+                    else:
+                        self.state.telemetry.recovery(recovered_at - safe_stop_started)
+                except Exception as rollback_error:
+                    self.state.telemetry.audit(
+                        "rollback_failed",
+                        actor="orchestrator",
+                        error_type=type(rollback_error).__name__,
+                    )
+                    raise RuntimeError("safe-stop rollback failed") from rollback_error
+            raise
+        finally:
+            if snapshot is not None and (completed or restored):
+                snapshot.cleanup()
+            self.state.telemetry.write_metrics()
+
+    def _schedule(self) -> None:
+        while True:
+            if all(
+                self.state.nodes[name].status == NodeStatus.SUCCEEDED
+                for name in NODE_ORDER
+            ):
+                return
+
+            requirements = self.state.nodes["requirements"]
+            if requirements.status != NodeStatus.SUCCEEDED:
+                self._execute_node("requirements")
+            if self.requirements_ambiguous and self._approved_hashes.get("requirements") != requirements.output_hash:
+                self._human_approval("requirements")
+
+            architecture = self.state.nodes["architecture"]
+            if architecture.status != NodeStatus.SUCCEEDED:
+                self._execute_node("architecture")
+                self._human_approval("architecture")
+
+            pending_parallel = [
+                node
+                for node in PARALLEL_NODES
+                if self.state.nodes[node].status != NodeStatus.SUCCEEDED
+            ]
+            if pending_parallel:
+                self._execute_parallel(pending_parallel)
+
+            if all(
+                self.state.nodes[node].status == NodeStatus.SUCCEEDED
+                for node in PARALLEL_NODES
+            ):
+                release = self.state.nodes["release_readiness"]
+                if release.status != NodeStatus.SUCCEEDED:
+                    self._execute_node("release_readiness")
+                    self._human_approval("release_readiness")
+
+            if all(
+                self.state.nodes[name].status == NodeStatus.SUCCEEDED
+                for name in NODE_ORDER
+            ):
+                return
+
+    def _execute_parallel(self, nodes: list[str]) -> None:
+        self.state.telemetry.audit(
+            "parallel_barrier_entered",
+            actor="orchestrator",
+            nodes=nodes,
+        )
+        errors: list[Exception] = []
+        with ThreadPoolExecutor(max_workers=len(nodes), thread_name_prefix="orchestrator") as pool:
+            futures = {pool.submit(self._execute_node, node): node for node in nodes}
+            for future in as_completed(futures):
+                try:
+                    future.result()
+                except Exception as exc:
+                    errors.append(exc)
+        if errors:
+            raise errors[0]
+        self.state.telemetry.audit(
+            "parallel_barrier_satisfied",
+            actor="orchestrator",
+            nodes=nodes,
+        )
+
+    def _execute_node(self, node: str) -> None:
+        node_state = self.state.nodes[node]
+        spec = self.specs[node]
+        try:
+            spec.entry_gate(self.state)
+        except PolicyViolation:
+            self.state.telemetry.audit(
+                "entry_gate_failed",
+                actor="orchestrator",
+                node=node,
+                status=node_state.status.value,
+            )
+            self._mark_failed(node, "entry gate rejected execution")
+            raise
+        self.state.telemetry.audit(
+            "node_transition",
+            actor="orchestrator",
+            node=node,
+            from_status=node_state.status.value,
+            to_status=NodeStatus.RUNNING.value,
+        )
+        node_state.status = NodeStatus.RUNNING
+        self.state.telemetry.node_started()
+        feedback: str | None = None
+
+        for attempt in range(1, self.max_retries + 2):
+            node_state.attempts += 1
+            self.state.telemetry.audit(
+                "attempt_started",
+                actor="orchestrator",
+                node=node,
+                attempt=attempt,
+                max_retries=self.max_retries,
+            )
+            started = time.monotonic()
+            try:
+                upstream = self._upstream_artifacts(node)
+                agent_started = time.monotonic()
+                try:
+                    output = self.agent.generate(
+                        node,
+                        requirement_text=self.state.requirement_text,
+                        upstream=upstream,
+                        error_feedback=feedback,
+                    )
+                finally:
+                    self.state.telemetry.add_ai_latency(
+                        time.monotonic() - agent_started
+                    )
+                spec.exit_gate(output)
+                if node == "implementation":
+                    apply_implementation_output(self.state.target, output)
+                digest = self.state.write_artifact(node, output, actor="ai")
+                node_state.output_hash = digest
+                node_state.status = NodeStatus.SUCCEEDED
+                node_state.first_pass = attempt == 1
+                self.state.telemetry.node_succeeded(attempt)
+                self.state.telemetry.audit(
+                    "node_transition",
+                    actor="orchestrator",
+                    node=node,
+                    from_status=NodeStatus.RUNNING.value,
+                    to_status=NodeStatus.SUCCEEDED.value,
+                    attempt=attempt,
+                    output_hash=digest,
+                )
+                if node_state.first_failure_at is not None:
+                    self.state.telemetry.recovery(
+                        time.monotonic() - node_state.first_failure_at
+                    )
+                    node_state.first_failure_at = None
+                return
+            except PolicyViolation:
+                if node_state.first_failure_at is None:
+                    node_state.first_failure_at = time.monotonic()
+                self._mark_failed(node, "exit policy rejected output")
+                raise
+            except Exception as exc:
+                if node_state.first_failure_at is None:
+                    node_state.first_failure_at = started
+                feedback = f"{type(exc).__name__}: {exc}"
+                self.state.telemetry.audit(
+                    "attempt_failed",
+                    actor="ai",
+                    node=node,
+                    attempt=attempt,
+                    error_type=type(exc).__name__,
+                )
+                if attempt > self.max_retries:
+                    node_state.status = NodeStatus.FAILED
+                    self.state.telemetry.audit(
+                        "node_transition",
+                        actor="orchestrator",
+                        node=node,
+                        from_status=NodeStatus.RUNNING.value,
+                        to_status=NodeStatus.FAILED.value,
+                        attempt=attempt,
+                    )
+                    raise RuntimeError(
+                        f"{node} failed after {self.max_retries} retries"
+                    ) from exc
+                self.state.telemetry.retry()
+                self.state.telemetry.audit(
+                    "retry_scheduled",
+                    actor="orchestrator",
+                    node=node,
+                    attempt=attempt + 1,
+                    feedback_injected=True,
+                )
+
+    def _upstream_artifacts(self, node: str) -> dict[str, str]:
+        upstream: dict[str, str] = {}
+        for dependency in NODE_DEPENDENCIES[node]:
+            path = self.state.artifact_path(dependency)
+            if path.is_file():
+                upstream[dependency] = path.read_text(encoding="utf-8")
+        return upstream
+
+    def _human_approval(self, node: str) -> set[str]:
+        before = self.state.existing_artifact_hashes()
+        artifact = self.state.artifact_path(node)
+        decision = ""
+        while decision != "y":
+            interaction_started = time.monotonic()
+            current_text = artifact.read_text(encoding="utf-8")
+            reply = self.hitl.respond(node, artifact, current_text)
+            elapsed = time.monotonic() - interaction_started
+            self.state.telemetry.add_human_latency(elapsed)
+            decision = reply.decision.strip().lower()
+            self.state.telemetry.audit(
+                "human_approval",
+                actor="human",
+                node=node,
+                approval=decision,
+            )
+            if decision == "n":
+                self._mark_failed(node, "human rejected approval")
+                raise PolicyViolation(f"human rejected {node}")
+            if decision == "edit":
+                if reply.edited_text is None:
+                    self._mark_failed(node, "human edit had no replacement text")
+                    raise PolicyViolation("edit decision did not include replacement text")
+                try:
+                    self.specs[node].exit_gate(reply.edited_text)
+                except PolicyViolation:
+                    self._mark_failed(node, "human-edited artifact failed exit gate")
+                    raise
+                digest = self.state.write_artifact(
+                    node, reply.edited_text, actor="human"
+                )
+                self.state.nodes[node].output_hash = digest
+                continue
+            if decision != "y":
+                self._mark_failed(node, "invalid human approval response")
+                raise PolicyViolation("human approval must be y, n, or edit")
+            final_text = artifact.read_text(encoding="utf-8")
+            try:
+                self.specs[node].exit_gate(final_text)
+            except PolicyViolation:
+                self._mark_failed(node, "approved artifact failed exit gate")
+                raise
+            if node == "implementation":
+                apply_implementation_output(self.state.target, final_text)
+
+        after = self.state.existing_artifact_hashes()
+        changed = {
+            name
+            for name in set(before) | set(after)
+            if before.get(name) != after.get(name)
+        }
+        invalidated: set[str] = set()
+        for changed_node in changed:
+            new_hash = after.get(changed_node)
+            self.state.nodes[changed_node].output_hash = new_hash
+            self.state.telemetry.audit(
+                "artifact_hash_drift",
+                actor="human",
+                node=changed_node,
+                old_hash=before.get(changed_node),
+                output_hash=new_hash,
+            )
+            dependents = self._downstream_closure(changed_node)
+            if changed_node == node:
+                dependents.discard(node)
+            invalidated.update(dependents)
+        for dependent in invalidated:
+            old_status = self.state.nodes[dependent].status
+            self.state.nodes[dependent].status = NodeStatus.PENDING
+            self.state.nodes[dependent].first_pass = False
+            self.state.telemetry.audit(
+                "node_invalidated",
+                actor="orchestrator",
+                node=dependent,
+                from_status=old_status.value,
+                to_status=NodeStatus.PENDING.value,
+                cause=sorted(changed),
+            )
+        current_hash = self.state.hash_file(artifact)
+        self._approved_hashes[node] = current_hash
+        self.state.telemetry.audit(
+            "human_approval_complete",
+            actor="human",
+            node=node,
+            approval="y",
+            output_hash=current_hash,
+        )
+        return invalidated
+
+    def _mark_failed(self, node: str, reason: str) -> None:
+        node_state = self.state.nodes[node]
+        previous = node_state.status
+        if previous == NodeStatus.FAILED:
+            return
+        node_state.status = NodeStatus.FAILED
+        self.state.telemetry.audit(
+            "node_transition",
+            actor="orchestrator",
+            node=node,
+            from_status=previous.value,
+            to_status=NodeStatus.FAILED.value,
+            reason=reason,
+        )
+
+    @staticmethod
+    def _downstream_closure(node: str) -> set[str]:
+        downstream: set[str] = set()
+        changed = True
+        while changed:
+            changed = False
+            for candidate, dependencies in NODE_DEPENDENCIES.items():
+                if candidate not in downstream and (
+                    node in dependencies or any(dep in downstream for dep in dependencies)
+                ):
+                    downstream.add(candidate)
+                    changed = True
+        return downstream
