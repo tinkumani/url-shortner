@@ -1,5 +1,14 @@
 # Agentic SDLC orchestrator and URL shortener
 
+## Evaluator Quick-Start & Repository Map
+
+| What to assess | Location and entry point |
+| --- | --- |
+| Canonical branch | `main` |
+| **Primary submission:** Java 17+, Spring Boot 3.3 and H2 | [`orchestrator/`](./orchestrator/) Java control plane, [`target-service/`](./target-service/) service, and recorded [`runs/`](./runs/). Run `./mvnw test` from the repository root. |
+| **Reference prototype:** Python 3.11+, zero third-party dependencies | [`orchestrator/`](./orchestrator/) `*.py` control plane, [`target_service/`](./target_service/) service, and recorded [`scenarios/`](./scenarios/). See [Python tests](#run-the-python-tests). |
+| Production migration | [Production architecture blueprint](./PRODUCTION_BLUEPRINT.md), a proposed design rather than a deployed implementation. |
+
 This repository contains Java and Python versions of an agentic SDLC
 orchestrator and URL shortener. The Java Maven modules are
 [`orchestrator/`](./orchestrator/) and [`target-service/`](./target-service/);
@@ -24,8 +33,7 @@ use; global Maven is not required.
 
 The current workspace now has generated target sources and tests. The
 Java `TESTING` stage runs `./mvnw -f <target>/pom.xml -DfailIfNoTests=true
-test` after implementation and before release approval, and checks fresh
-Surefire reports for at least one executed, passing test.
+test` after implementation and before release approval.
 
 ### Java replay scenarios
 
@@ -84,20 +92,11 @@ ambiguous audit records the requirements approval but **no drift event**.
 Live mode requires `AGENTIC_LIVE_COMMAND` set to the path of a trusted
 executable. The orchestrator invokes it with the stage name as its sole
 argument and sends scenario, direct upstream content, feedback, bounded target
-context and formatting instructions on stdin. For implementation/testing/documentation, it must output
-complete file blocks delimited by `@@file relative/path` and `@@end` on separate
-lines; documentation must produce only `openapi.yaml`. Other stages return
-plain text. The executable is not sandboxed. Filtering and redaction are best effort:
+context and formatting instructions on stdin. For implementation/testing, it must output complete
+file blocks delimited by `@@file relative/path` and `@@end` on separate
+lines; other stages return plain text. The executable is not sandboxed. Filtering and redaction are best effort:
 inspect the target and use only a trusted, authorized provider. Live output
 is not guaranteed correct or semantically adapted to edits.
-
-To opt into one Java fallback attempt, add
-`--allow-fallback --fallback-command ./trusted-provider` to `-Dexec.args`;
-the command must be an executable implementing the same live-provider
-protocol. Add `--approver NAME` and optionally `--approval-note NOTE` to
-record approval metadata; otherwise the approver defaults to `$USER`. With
-fallback enabled, target-affecting Java attempts serialize for snapshot
-isolation. Even a replay run can invoke the configured live fallback.
 
 ### Run the Java service
 
@@ -235,8 +234,6 @@ Fallback is disabled unless explicitly enabled and configured. In Python,
 `--allow-fallback --fallback-provider copilot` permits a single fallback
 attempt after primary attempts are exhausted or output policy rejects an
 attempt; use `api` instead of `copilot` only with the approved API environment.
-The configured adapter must be available; enabling fallback can make an
-otherwise offline replay invoke a live provider.
 Integrity failures, human rejection, and unsafe recovery fail closed. Specify
 `--approver NAME` and optionally `--approval-note NOTE` to record approval
 metadata; otherwise the approver defaults to `$USER`. Approval notes are kept

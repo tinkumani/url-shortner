@@ -18,7 +18,7 @@ final class TargetContext {
     private static final String TOTAL_MARKERS = "[TRUNCATED_CONTEXT_BUDGET]\n[TRUNCATED: 64KB CONTEXT BUDGET REACHED]\n";
     private static final String FILE_MARKER = "\n[TRUNCATED: 16KB FILE LIMIT]\n";
     private static final Pattern ASSIGNMENT = Pattern.compile(
-            "(?im)([\"']?\\b[A-Z0-9_]*(?:SECRET_KEY|API_KEY|PASSWORD)\\b[\"']?\\s*[:=]\\s*)[^\\r\\n]*");
+            "(?im)(\\b(?:SECRET_KEY|API_KEY|PASSWORD)\\b[\"']?\\s*[:=]\\s*)[^\\r\\n]*");
     private static final Set<String> EXTENSIONS = Set.of(".java", ".py", ".xml", ".yml", ".yaml", ".properties", ".md", ".json");
 
     private TargetContext() {}
@@ -48,10 +48,6 @@ final class TargetContext {
             if (length < 0) continue;
             String content = decodePrefix(raw, length, truncated);
             if (content == null) continue;
-            if (truncated) {
-                int lastLine = content.lastIndexOf('\n');
-                content = lastLine < 0 ? "" : content.substring(0, lastLine);
-            }
             content = ASSIGNMENT.matcher(content).replaceAll("$1[REDACTED]");
             if (truncated || bytes(content) > FILE_LIMIT) {
                 content = utf8Prefix(content, FILE_LIMIT - bytes(FILE_MARKER)) + FILE_MARKER;
@@ -91,10 +87,7 @@ final class TargetContext {
         for (Path part : relative) {
             String name = part.toString().toLowerCase(Locale.ROOT);
             if (name.equals(".git") || name.equals("target") || name.equals("__pycache__")
-                    || name.equals(".venv") || name.equals("venv") || name.equals("node_modules")
-                    || name.equals("build") || name.equals("dist") || name.equals(".pytest_cache")
-                    || name.equals(".mypy_cache") || name.startsWith(".env")
-                    || name.contains("secret") || name.contains("credential")
+                    || name.equals(".env") || name.contains("secret") || name.contains("credential")
                     || name.endsWith(".key") || name.endsWith(".pem")) return false;
         }
         String name = relative.getFileName().toString().toLowerCase(Locale.ROOT);

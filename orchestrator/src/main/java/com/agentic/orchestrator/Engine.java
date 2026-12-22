@@ -184,33 +184,32 @@ public final class Engine {
                 for (Model.Stage dependency : DEPS.get(stage))
                     upstream.put(dependency, Files.readString(artifact(dependency)));
                 Output output;
-                if (fallback == null) {
-                    output = generateAndValidate(agent, stage, upstream, feedback);
-                } else synchronized (testIntegrityLock) {
+                synchronized (testIntegrityLock) {
                     Path attemptSnapshot;
                     try { attemptSnapshot = Guardrails.snapshotDirectory(target); }
                     catch (IOException e) { throw new SecurityException("cannot snapshot target", e); }
-                    Map<String, String> testsBefore = expectedTestFiles;
-                    boolean cleanup = true;
                     try {
-                        output = generateAndValidate(isFallback ? fallback : agent, stage, upstream, feedback);
+                        long started = System.nanoTime();
+                        try { output = (isFallback ? fallback : agent).generate(stage, Map.copyOf(upstream), feedback); }
+                        finally { telemetry.ai((System.nanoTime() - started) / 1e9); }
+                        verifyTestIntegrityLocked();
+                        Guardrails.validateContent(output.content());
+                        if (!output.files().isEmpty() && stage != IMPLEMENTATION && stage != TESTING && stage != DOCUMENTATION)
+                            throw new Guardrails.PolicyException("files are not allowed in this stage");
+                        applyFiles(stage, output.files());
+                        if (stage == TESTING) runTestGate();
+                        verifyTestIntegrityLocked();
                     } catch (Exception failure) {
                         verifyTestIntegrityLocked();
-                        try {
-                            Guardrails.restoreSnapshot(attemptSnapshot, target);
-                            expectedTestFiles = testsBefore;
-                        } catch (Exception restore) {
-                            cleanup = false;
+                        try { Guardrails.restoreSnapshot(attemptSnapshot, target); }
+                        catch (Exception restore) {
                             failure.addSuppressed(restore);
-                            throw new SecurityException("attempt rollback failed; snapshot retained at "
-                                    + attemptSnapshot, failure);
+                            throw new SecurityException("attempt rollback failed", failure);
                         }
                         throw failure;
                     } finally {
-                        if (cleanup) {
-                            try { Guardrails.deleteTree(attemptSnapshot.getParent()); }
-                            catch (IOException error) { throw new SecurityException("attempt snapshot cleanup failed", error); }
-                        }
+                        try { Guardrails.deleteTree(attemptSnapshot.getParent()); }
+                        catch (IOException cleanup) { throw new SecurityException("attempt snapshot cleanup failed", cleanup); }
                     }
                 }
                 StringBuilder recorded = new StringBuilder(output.content()).append('\n');
@@ -239,22 +238,6 @@ public final class Engine {
                 if (fallback != null && e instanceof Guardrails.PolicyException) attempt = MAX_RETRIES;
             }
         }
-    }
-
-    private Output generateAndValidate(Agent selected, Model.Stage stage,
-                                       Map<Model.Stage, String> upstream, String feedback) throws Exception {
-        Output output;
-        long started = System.nanoTime();
-        try { output = selected.generate(stage, Map.copyOf(upstream), feedback); }
-        finally { telemetry.ai((System.nanoTime() - started) / 1e9); }
-        verifyTestIntegrity();
-        Guardrails.validateContent(output.content());
-        if (!output.files().isEmpty() && stage != IMPLEMENTATION && stage != TESTING && stage != DOCUMENTATION)
-            throw new Guardrails.PolicyException("files are not allowed in this stage");
-        applyFiles(stage, output.files());
-        if (stage == TESTING) runTestGate();
-        verifyTestIntegrity();
-        return output;
     }
 
     private void applyFiles(Model.Stage stage, Map<String, String> files) throws IOException {

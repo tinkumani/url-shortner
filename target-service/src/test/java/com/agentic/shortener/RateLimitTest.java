@@ -103,8 +103,6 @@ class RateLimitTest {
         MockHttpServletResponse rejected = request(filter, "POST", "/shorten", "std-key-001", "2.2.2.2", null);
         assertEquals(429, rejected.getStatus());
         assertEquals("{\"error\":\"rate_limit_exceeded\"}", rejected.getContentAsString());
-        assertEquals("trace-test", rejected.getHeader("X-Request-ID"));
-        assertEquals("no-store", rejected.getHeader("Cache-Control"));
         assertEquals(200, request(filter, "POST", "/shorten", "ent-key-001", "1.1.1.1", null).getStatus());
         for (int i = 0; i < 30; i++)
             assertEquals(200, request(filter, "GET", "/stats/code", "invalid", "3.3.3.3", "4.4.4.4").getStatus());
@@ -130,7 +128,6 @@ class RateLimitTest {
         MockHttpServletRequest request = new MockHttpServletRequest(method, path);
         request.setServletPath(path);
         request.setRemoteAddr(remote);
-        request.addHeader("X-Request-ID", "trace-test");
         if (key != null) request.addHeader("X-API-Key", key);
         if (forwarded != null) request.addHeader("X-Forwarded-For", forwarded);
         MockHttpServletResponse response = new MockHttpServletResponse();

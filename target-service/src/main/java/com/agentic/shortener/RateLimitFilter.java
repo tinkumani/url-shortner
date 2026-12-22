@@ -45,10 +45,6 @@ public class RateLimitFilter extends OncePerRequestFilter {
             return;
         }
         response.setStatus(result == TokenBucket.Result.FULL ? 503 : 429);
-        String requestId = request.getHeader("X-Request-ID");
-        response.setHeader("X-Request-ID", requestId != null && requestId.matches("[A-Za-z0-9._~-]{1,128}")
-                ? requestId : java.util.UUID.randomUUID().toString());
-        response.setHeader("Cache-Control", "no-store");
         response.setContentType("application/json");
         response.getWriter().write(result == TokenBucket.Result.FULL
                 ? "{\"error\":\"rate_limit_state_full\"}" : "{\"error\":\"rate_limit_exceeded\"}");

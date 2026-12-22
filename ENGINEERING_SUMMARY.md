@@ -18,11 +18,7 @@ downstream invalidation on detected upstream drift. Replay emits static
 templates; live mode invokes a configured external executable and is not
 guaranteed to adapt code correctly. The Java service uses an in-memory H2
 database by default, Base62 codes, HTTPS destination checks, a 30-day TTL
-ceiling, 302 redirects and a bounded background analytics queue. Per-process
-token buckets limit creation and stats: enterprise keys get 150 capacity and
-15 tokens/second; standard keys and anonymous IPs get 30 and 3. Redirects and
-health remain unthrottled. The documentation stage generates an OpenAPI
-contract matching each replay scenario.
+ceiling, 302 redirects and a bounded background analytics queue.
 
 ### Recorded Java runs
 
@@ -133,34 +129,26 @@ connects, so DNS rebinding/redirect behavior still warrants independent review.
 
 The engines limit retries, snapshot for rollback and enforce byte-for-byte
 baselines for pre-existing test files. Python executes target `unittest` after
-implementation; Java executes target Maven tests and checks fresh Surefire
-reports. Both fail closed for failed, zero-test and all-skipped suites.
-Disabled-test checks and hashes cannot prove semantic test integrity or
+implementation and fails closed on zero tests; Java executes target Maven
+tests. Disabled-test checks and hashes cannot prove semantic test integrity or
 isolate untrusted code. Preserve independent baselines and review results.
 The orchestrator does not enforce a human-approved file allowlist.
 
-Fallback is disabled by default; when explicitly configured, it runs once
-after primary exhaustion or generated-output policy failure and must pass the
-same gates. Human rejection, integrity failures and mandatory-test failures
-remain terminal. Audit events identify the supplied approver and optionally
-record a note. New JSONL events are chained to the exact previous line, and
-metrics include `fallback_count`; historical unchained logs are unchanged.
-An unkeyed chain without an external checkpoint cannot authenticate an
-approver or detect full replacement or truncation.
-
 ## Assumptions and prototype limitations
+
+The proposed migration and its delivery guarantees are detailed in the
+[production architecture blueprint](./PRODUCTION_BLUEPRINT.md); it is not
+implemented by the current prototype.
 
 - Replay validates control-plane scheduling and drift mechanics using static
   fixtures; it cannot semantically adapt implementation to upstream edits.
-  Live mode passes direct upstream artifacts and a filtered, sorted target
-  context (16 KiB per file, 64 KiB total) to a provider, except at release
-  readiness. Redaction is best effort; providers must be trusted and
-  authorized. Adaptive generation and correctness are not guaranteed.
-- These are single-node H2/SQLite, in-memory-cache, process-local rate-limit
-  and in-memory-queue prototypes.
+  Live mode passes direct upstream artifacts to a provider, but adaptive
+  generation and correctness are not guaranteed; it does not automatically
+  ingest the target source.
+- This is a single-node SQLite/in-memory-cache and in-memory-queue prototype.
   Distributed deployment would need shared durable storage, rate limits and
-  analytics infrastructure, such as appropriately engineered PostgreSQL,
-  Redis and Kafka services, plus observability, TLS and operational controls.
+  analytics infrastructure, such as appropriately designed PostgreSQL and
+  Redis services, plus observability, TLS and operational controls.
 - The default enterprise TTL cap changes the previous explicit one-year
   limit to 30 days; omitted TTLs remain non-expiring unless configured.
   Test environments and mocked DNS do not establish production latency SLAs.

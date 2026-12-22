@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import os
-import shutil
 import sys
 import uuid
 from pathlib import Path
@@ -60,13 +59,6 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.allow_fallback != bool(args.fallback_provider):
         parser.error("--allow-fallback and --fallback-provider must be specified together")
-    if args.fallback_provider == "copilot" and not shutil.which("copilot"):
-        parser.error("fallback provider requires the Copilot CLI on PATH")
-    if args.fallback_provider == "api" and (
-        not (args.api_endpoint or os.environ.get("ORCHESTRATOR_LLM_API_URL"))
-        or not os.environ.get("ORCHESTRATOR_LLM_API_KEY")
-    ):
-        parser.error("API fallback requires an endpoint and ORCHESTRATOR_LLM_API_KEY")
     if not args.approver or not args.approver.strip():
         parser.error("--approver or USER is required")
     if (args.run_dir / "audit_trace.jsonl").exists():

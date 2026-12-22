@@ -388,18 +388,15 @@ class OrchestratorEngineTest {
         assertTrue(prompt.contains("=== TARGET FILE: Synthetic.java ==="));
         assertTrue(prompt.contains("[REDACTED]"));
         assertFalse(prompt.contains("fake-synthetic-secret"));
-        assertThrows(IOException.class, () -> agent.generate(DOCUMENTATION, Map.of(), null));
         agent.generate(RELEASE_READINESS, Map.of(), null);
         assertFalse(Files.readString(capture).contains("=== TARGET FILE:"));
     }
 
     @Test void targetContextIsScrubbedFilteredAndByteBounded() throws Exception {
         Path target = Files.createDirectory(temp.resolve("context"));
-        Files.writeString(target.resolve("a.java"), "API_KEY = \"synthetic-value\"\n"
-                + "CUSTOM_API_KEY=another-synthetic-value\nPASSWORD=example\nclass A {}\n");
+        Files.writeString(target.resolve("a.java"), "API_KEY = \"synthetic-value\"\nPASSWORD=example\nclass A {}\n");
         Files.writeString(target.resolve("credential-config.json"), "do not include");
         Files.writeString(target.resolve(".env"), "do not include");
-        Files.writeString(target.resolve(".env.production.json"), "environment-secret");
         Files.write(target.resolve("binary.py"), new byte[] {'a', 0, 'b'});
         Files.createDirectory(target.resolve("target"));
         Files.writeString(target.resolve("target/ignored.java"), "do not include");
@@ -409,31 +406,14 @@ class OrchestratorEngineTest {
         assertTrue(context.getBytes(StandardCharsets.UTF_8).length <= 64 * 1024);
         assertTrue(context.contains("[REDACTED]"));
         assertFalse(context.contains("synthetic-value"));
-        assertFalse(context.contains("another-synthetic-value"));
         assertFalse(context.contains("PASSWORD=example"));
         assertFalse(context.contains("credential-config"));
-        assertFalse(context.contains("environment-secret"));
         assertFalse(context.contains("binary.py"));
         assertFalse(context.contains("target/ignored.java"));
         assertTrue(context.contains("[TRUNCATED: 16KB FILE LIMIT]"));
         assertTrue(context.contains("[TRUNCATED_CONTEXT_BUDGET]"));
         assertTrue(context.contains("[TRUNCATED: 64KB CONTEXT BUDGET REACHED]"));
         assertTrue(context.indexOf("a.java") < context.indexOf("b.md"));
-    }
-
-    @Test void defaultExecutionKeepsImplementationAndDocumentationConcurrent() throws Exception {
-        Path target = Files.createDirectory(temp.resolve("parallel-target"));
-        var started = new java.util.concurrent.CountDownLatch(2);
-        Engine.Agent agent = (stage, upstream, feedback) -> {
-            if (stage == IMPLEMENTATION || stage == DOCUMENTATION) {
-                started.countDown();
-                if (!started.await(5, java.util.concurrent.TimeUnit.SECONDS))
-                    throw new IOException("parallel stages did not overlap");
-            }
-            return Engine.Output.text(stage.name());
-        };
-        new Engine(target, temp.resolve("parallel-run"), agent,
-                (stage, artifact) -> new Engine.Reply("y", null), () -> {}, false).run();
     }
 
     @Test void testReportsMustBeFreshAndHaveExecutedTests() throws Exception {

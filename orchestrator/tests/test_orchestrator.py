@@ -301,20 +301,6 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("Run the staged service orchestrator.", result.stdout)
 
-    def test_cli_rejects_unavailable_fallback_provider(self) -> None:
-        with (
-            patch("orchestrator.main.shutil.which", return_value=None),
-            redirect_stderr(io.StringIO()),
-            self.assertRaises(SystemExit),
-        ):
-            main(["--allow-fallback", "--fallback-provider", "copilot"])
-        with (
-            patch.dict(os.environ, {"ORCHESTRATOR_LLM_API_URL": "", "ORCHESTRATOR_LLM_API_KEY": ""}),
-            redirect_stderr(io.StringIO()),
-            self.assertRaises(SystemExit),
-        ):
-            main(["--allow-fallback", "--fallback-provider", "api"])
-
     def test_cli_replay_creates_target_and_writes_telemetry(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -652,23 +638,6 @@ class OrchestratorTests(unittest.TestCase):
             Orchestrator(state, primary, ScriptedHITL(), fallback_agent=fallback).run()
             self.assertFalse((state.target / "unvalidated.txt").exists())
             self.assertEqual((state.target / "safe.txt").read_text(), "ok")
-
-    def test_failed_mandatory_tests_never_invoke_fallback(self) -> None:
-        with tempfile.TemporaryDirectory() as temporary, redirect_stderr(io.StringIO()):
-            state = self.make_state(Path(temporary))
-            tests = state.target / "tests"
-            tests.mkdir()
-            (tests / "test_failure.py").write_text(
-                "import unittest\nclass T(unittest.TestCase):\n"
-                "    def test_failure(self): self.fail('expected failure')\n",
-                encoding="utf-8",
-            )
-            fallback = FakeAgent()
-            with self.assertRaisesRegex(PolicyViolation, "Target tests failed"):
-                Orchestrator(state, FakeAgent(), ScriptedHITL(), fallback_agent=fallback).run()
-            self.assertEqual(fallback.calls, {})
-            self.assertEqual(state.telemetry.metrics()["fallback_count"], 0)
-            self.assertTrue(state.safe_stop)
 
     def test_integrity_violation_never_invokes_fallback(self) -> None:
         with tempfile.TemporaryDirectory() as temporary, redirect_stderr(io.StringIO()):

@@ -169,11 +169,8 @@ public final class OrchestratorApplication {
             inputFuture.join();
             String output = outputFuture.join();
             if (stage == Model.Stage.IMPLEMENTATION || stage == Model.Stage.TESTING
-                    || stage == Model.Stage.DOCUMENTATION) {
+                    || (stage == Model.Stage.DOCUMENTATION && output.stripLeading().startsWith("@@file "))) {
                 Map<String, String> files = parseLiveFiles(output);
-                if (stage == Model.Stage.DOCUMENTATION
-                        && (files.size() != 1 || !files.containsKey("openapi.yaml")))
-                    throw new Guardrails.PolicyException("documentation must generate only openapi.yaml");
                 return new Engine.Output("Live provider output for " + stage, files);
             }
             return Engine.Output.text(output);

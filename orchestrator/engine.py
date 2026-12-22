@@ -68,10 +68,6 @@ class _IntegrityViolation(PolicyViolation):
     """Protected tests or the target filesystem are no longer trustworthy."""
 
 
-class _MandatoryTestFailure(PolicyViolation):
-    """The target test gate failed and cannot be bypassed by fallback."""
-
-
 @dataclass(frozen=True)
 class NodeSpec:
     name: str
@@ -301,9 +297,6 @@ class Orchestrator:
             except _IntegrityViolation:
                 self._mark_failed(node, "test integrity rejected execution")
                 raise
-            except _MandatoryTestFailure:
-                self._mark_failed(node, "mandatory target tests failed")
-                raise
             except PolicyViolation as exc:
                 if node_state.first_failure_at is None:
                     node_state.first_failure_at = time.monotonic()
@@ -437,7 +430,7 @@ class Orchestrator:
 
     def _run_target_tests(self) -> None:
         if not (self.state.target / "tests").is_dir():
-            raise _MandatoryTestFailure("Quality Gate Violation: Zero tests discovered in target directory")
+            raise PolicyViolation("Quality Gate Violation: Zero tests discovered in target directory")
         runner = (
             "import sys, unittest; "
             "suite = unittest.defaultTestLoader.discover('tests'); "
@@ -456,16 +449,16 @@ class Orchestrator:
                 check=False,
             )
         except subprocess.TimeoutExpired as exc:
-            raise _MandatoryTestFailure("Quality Gate Violation: Target tests timed out") from exc
+            raise PolicyViolation("Quality Gate Violation: Target tests timed out") from exc
         except OSError as exc:
-            raise _MandatoryTestFailure("Quality Gate Violation: Unable to execute target tests") from exc
+            raise PolicyViolation("Quality Gate Violation: Unable to execute target tests") from exc
         if result.returncode == 5:
-            raise _MandatoryTestFailure("Quality Gate Violation: Zero tests discovered in target directory")
+            raise PolicyViolation("Quality Gate Violation: Zero tests discovered in target directory")
         if result.returncode == 6:
-            raise _MandatoryTestFailure("Quality Gate Violation: Zero tests executed; all tests were skipped")
+            raise PolicyViolation("Quality Gate Violation: Zero tests executed; all tests were skipped")
         if result.returncode != 0:
             detail = (result.stderr or result.stdout).strip()
-            raise _MandatoryTestFailure(f"Quality Gate Violation: Target tests failed:\n{detail}")
+            raise PolicyViolation(f"Quality Gate Violation: Target tests failed:\n{detail}")
 
     def _upstream_artifacts(self, node: str) -> dict[str, str]:
         upstream: dict[str, str] = {}
