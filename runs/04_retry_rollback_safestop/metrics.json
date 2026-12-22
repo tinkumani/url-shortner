@@ -1,0 +1,13 @@
+{
+  "ai_latency_seconds": 0.08773850137367845,
+  "correlation_id": "0dd4c771-d74c-4693-a4ca-0c02a717a57a",
+  "fallback_count": 0,
+  "first_pass_successes": 0,
+  "first_pass_yield": 0.0,
+  "human_latency_seconds": 0.0,
+  "mttr_seconds": 0.09211458312347531,
+  "nodes_started": 1,
+  "retry_count": 3,
+  "rollback_count": 1,
+  "run_id": "6f27cddf-44ad-4728-b75f-33972581e43f"
+}
